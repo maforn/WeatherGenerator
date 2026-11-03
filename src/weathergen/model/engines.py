@@ -12,6 +12,7 @@ import math
 import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
+from torch.distributed.fsdp import FSDPModule
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
@@ -31,6 +32,34 @@ from weathergen.model.embeddings import (
 from weathergen.model.layers import MLP, KwargLayerNorm
 from weathergen.model.utils import ActivationFactory
 from weathergen.utils.utils import get_dtype
+
+
+def checkpoint_layers(layers, per_block: bool, x, use_reentrant: bool = False, **kwargs):
+    """Run ``layers`` with one activation checkpoint per layer or, with ``per_block``, per block
+    (an attention layer and the layers up to the next one): half as many inputs are saved for
+    the backward pass, with the same math. ``kwargs`` go to every layer, as in the block loops
+    (layers ignore the ones they don't take)."""
+    attention = (MultiSelfAttentionHead, MultiSelfAttentionHeadLocal, MultiSelfAttentionHeadVarlen)
+    groups: list[list[torch.nn.Module]] = []
+    for layer in layers:
+        if not groups or not per_block or isinstance(layer, attention):
+            groups.append([])
+        groups[-1].append(layer)
+    for group in groups:
+        x = checkpoint(_run_layers, group, x, use_reentrant=use_reentrant, **kwargs)
+    return x
+
+
+def _run_layers(layers, x, **kwargs):
+    # FSDP gathers a module's weights only for its own backward, so a recompute over several
+    # modules has to gather the weights of the others first
+    if len(layers) > 1:
+        for layer in layers:
+            if isinstance(layer, FSDPModule):
+                layer.unshard()
+    for layer in layers:
+        x = layer(x) if isinstance(layer, torch.nn.LayerNorm) else layer(x, **kwargs)
+    return x
 
 
 class EmbeddingEngine(torch.nn.Module):
@@ -269,9 +298,10 @@ class LocalAssimilationEngine(torch.nn.Module):
             )
 
     def forward(self, tokens_c, cell_lens_c, use_reentrant):
-        for block in self.ae_local_blocks:
-            tokens_c = checkpoint(block, tokens_c, x_lens=cell_lens_c, use_reentrant=use_reentrant)
-        return tokens_c
+        per_block = self.cf.get("checkpoint_per_block", False)
+        return checkpoint_layers(
+            self.ae_local_blocks, per_block, tokens_c, use_reentrant, x_lens=cell_lens_c
+        )
 
 
 class Local2GlobalAssimilationEngine(torch.nn.Module):
@@ -761,12 +791,12 @@ class ForecastingEngine(torch.nn.Module):
                         use_reentrant=False,
                     )
         else:
-            for block in self.fe_blocks:
-                # conditioning is the ungated AdaLN aux signal (always None today, since
-                # dim_aux is only set for the diffusion "ada_ln" conditioning type above).
-                tokens = checkpoint(
-                    block, tokens, coords=coords, ada_ln_aux=conditioning, use_reentrant=False
-                )
+            # conditioning is the ungated AdaLN aux signal (always None today, since
+            # dim_aux is only set for the diffusion "ada_ln" conditioning type above).
+            per_block = self.cf.get("checkpoint_per_block", False)
+            tokens = checkpoint_layers(
+                self.fe_blocks, per_block, tokens, coords=coords, ada_ln_aux=conditioning
+            )
 
         if self.out_proj is not None:
             # tokens = self.out_proj(tokens)  # (B, H, 2D) -> (B, H, D)
@@ -919,13 +949,17 @@ class TargetPredictionEngineClassic(nn.Module):
                 )
             )
 
-    def forward(self, latent, output, latent_lens, output_lens, coordinates):
+    def forward(self, latent, output, latent_lens, output_lens, coordinates, latent_index=None):
+        """``latent_index``: if given, the key/value tokens are ``latent[latent_index]``."""
         tc_tokens = output
         tcs_lens = output_lens
         tokens_stream = latent
         tokens_lens = latent_lens
         tcs_aux = coordinates
 
+        # the cross-attention selects its key/value rows with x_kv_index; the other blocks
+        # ignore it
+        index = {} if latent_index is None else {"x_kv_index": latent_index}
         for block in self.tte:
             tc_tokens = checkpoint(
                 block,
@@ -935,6 +969,7 @@ class TargetPredictionEngineClassic(nn.Module):
                 x_q_lens=tcs_lens,
                 x_kv_lens=tokens_lens,
                 ada_ln_aux=tcs_aux,
+                **index,
                 use_reentrant=False,
             )
         return tc_tokens

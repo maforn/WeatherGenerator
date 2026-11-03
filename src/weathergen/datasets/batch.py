@@ -82,6 +82,7 @@ class Sample:
         include_source: bool = True,
         include_target_coords: bool = True,
         include_target_tokens: bool = True,
+        source_dtype=None,
     ) -> None:
         for key in self.meta_info.keys():
             self.meta_info[key].mask = (
@@ -98,6 +99,7 @@ class Sample:
                     include_source,
                     include_target_coords,
                     include_target_tokens,
+                    source_dtype=source_dtype,
                 )
 
     def clear_target_coordinates(self, target_steps: list[int]) -> None:
@@ -210,6 +212,7 @@ class BatchSamples:
         include_source: bool = True,
         include_target_coords: bool = True,
         include_target_tokens: bool = True,
+        source_dtype=None,
     ):
         for sample in self.samples:
             sample.to_device(
@@ -218,6 +221,7 @@ class BatchSamples:
                 include_source,
                 include_target_coords,
                 include_target_tokens,
+                source_dtype=source_dtype,
             )
 
         if include_source:
@@ -429,13 +433,13 @@ class ModelBatch:
 
         return self
 
-    def to_device(self, device):  # -> ModelBatch
+    def to_device(self, device, source_dtype=None):  # -> ModelBatch
         """
-        Move batch to device
+        Move batch to device; ``source_dtype``, if given, is the dtype of the source tokens there
         """
 
-        self.source_samples.to_device(device)
-        self.target_samples.to_device(device)
+        self.source_samples.to_device(device, source_dtype=source_dtype)
+        self.target_samples.to_device(device, source_dtype=source_dtype)
 
         self.device = device
 

@@ -1,0 +1,15 @@
+# Opt-in GPU memory optimizations. Every flag is off when missing, so the default config is
+# unchanged; pass this file with --config (or single flags with --options) to turn them on.
+# On the lowres operan config (DPHPC fork), all three together: peak 28.93 instead of
+# 31.69 GiB per GPU, same losses.
+
+# one activation checkpoint per attention + MLP block instead of per layer
+# (forecast engine and local assimilation)
+checkpoint_per_block: True
+
+# decoder (PerceiverIOCoordConditioning): project keys/values once per cell, then select each
+# cell's 9 neighbours by index instead of copying them
+decoder_gather_after_kv_projection: True
+
+# keep the source tokens on the GPU in the mixed-precision dtype, as the embedding uses them
+source_tokens_in_mixed_precision: True

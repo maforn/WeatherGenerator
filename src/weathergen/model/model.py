@@ -1144,7 +1144,21 @@ class Model(torch.nn.Module):
         idxs = (
             model_params.hp_nbours.unsqueeze(0).repeat((batch_size, 1, 1)) + batch_offsets
         ).flatten(0, 1)
-        tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
+        decoder_kwargs = {}
+        if (
+            self.cf.get("decoder_gather_after_kv_projection", False)
+            and self.cf.decoder_type == "PerceiverIOCoordConditioning"
+        ):
+            # pass the row numbers of the 9 neighbours instead of a 9x copy of the tokens; the
+            # decoder projects keys/values once per cell and selects the same rows afterwards
+            num_queries = s[2]
+            rows = torch.arange(num_queries, device=idxs.device)
+            decoder_kwargs["latent_index"] = (
+                idxs.flatten()[:, None] * num_queries + rows
+            ).flatten()
+            tokens_nbors = tokens.reshape(s).flatten(0, 2)
+        else:
+            tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
         # TODO: precompute in model_params?
         tokens_nbors_lens = torch.full(
             (s[0] * s[1] + 1,), fill_value=9, dtype=torch.int32, device=tokens_nbors.device
@@ -1215,6 +1229,7 @@ class Model(torch.nn.Module):
                         latent_lens=tokens_nbors_lens,
                         output_lens=tcs_lens,
                         coordinates=t_coords,
+                        **decoder_kwargs,
                     )
 
                     # final prediction head to map back to physical space
