@@ -101,6 +101,7 @@ class EmbeddingEngine(torch.nn.Module):
                     use_xsa=self.cf.get("use_xsa", False),
                     unembed_mode=self.cf.embed_unembed_mode,
                     stream_name=stream_name,
+                    num_chunks=self.cf.get("embed_num_chunks", 1),
                 )
             elif si["embed"]["net"] == "linear":
                 self.embeds[stream_name] = StreamEmbedLinear(
@@ -172,10 +173,15 @@ class EmbeddingEngine(torch.nn.Module):
 
         else:
             scatter_idxs = self.get_scatter_idxs_vectorized(batch)
-            scatter_idxs = scatter_idxs.unsqueeze(1).repeat((1, self.cf.ae_local_dim_embed))
 
             # actual scatter operation and apply per cell positional encoding
-            tokens_all.scatter_(0, scatter_idxs, torch.cat(x_embeds))
+            if self.cf.get("embed_index_copy", False):
+                # same result with the 1D row index but without repeating
+                tokens_all.index_copy_(0, scatter_idxs, torch.cat(x_embeds))
+            else:
+                # original path (default)
+                scatter_idxs = scatter_idxs.unsqueeze(1).repeat((1, self.cf.ae_local_dim_embed))
+                tokens_all.scatter_(0, scatter_idxs, torch.cat(x_embeds))
 
         pe_idxs = self.get_pe_idxs_vectorized(batch)
         tokens_all = tokens_all + pe_embed[pe_idxs]
