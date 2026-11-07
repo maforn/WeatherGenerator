@@ -201,6 +201,10 @@ class EncoderModule(torch.nn.Module):
         tokens_global_unmasked = []
         posteriors = []
 
+        # one checkpoint around each chunk's local engine: only the chunk input is kept until
+        # the backward instead of every block's input, for one more forward of the engine
+        local_outer = self.cf.get("ae_local_checkpoint_outer", False)
+
         for i in range(cell_lens.shape[0] // clen):
             # make sure we properly catch all elements in last chunk
             i_end = (i + 1) * clen if i < (cell_lens.shape[0] // clen) - 1 else cell_lens.shape[0]
@@ -221,7 +225,12 @@ class EncoderModule(torch.nn.Module):
             q_cells_lens_cur = q_cells_lens[: cell_lens_cur.shape[0]]
 
             # local assimilation model
-            toks = self.ae_local_engine(toks, cell_lens_cur, use_reentrant=False)
+            if local_outer:
+                toks = checkpoint(
+                    self.ae_local_engine, toks, cell_lens_cur, False, use_reentrant=False
+                )
+            else:
+                toks = self.ae_local_engine(toks, cell_lens_cur, use_reentrant=False)
 
             toks, posteriors_c = self.interpolate_latents(toks)
             posteriors += [posteriors_c]
