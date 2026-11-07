@@ -898,12 +898,26 @@ class Model(torch.nn.Module):
 
             if self.forecast_engine:
                 # apply forecasting engine
-                tokens = self.forecast_engine(
-                    tokens,
-                    step,
-                    meta_info=fe_meta_info,
-                    coords=model_params.rope_coords,
-                )
+                if self.cf.get("fe_checkpoint_per_step", False) and not diff_cf.get(
+                    "enabled", False
+                ):
+                    # keep only the step input for the backward, which reruns this step's
+                    # forecast engine (with its own checkpoints inside) before going through it
+                    tokens = checkpoint(
+                        self.forecast_engine,
+                        tokens,
+                        step,
+                        meta_info=fe_meta_info,
+                        coords=model_params.rope_coords,
+                        use_reentrant=False,
+                    )
+                else:
+                    tokens = self.forecast_engine(
+                        tokens,
+                        step,
+                        meta_info=fe_meta_info,
+                        coords=model_params.rope_coords,
+                    )
 
                 # Diffusion denoising trajectory: by default only the final ODE state is a
                 # real forecast-step prediction, decoded once below like any other step.
