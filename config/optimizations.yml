@@ -76,3 +76,7 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# data loader: encode the source times once per run of equal times and repeat the rows, instead of
+# once per point (same values)
+fast_time_encoding: True

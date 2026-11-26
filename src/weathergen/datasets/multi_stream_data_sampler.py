@@ -140,6 +140,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             self.masker,
             target_requested_fields_only=cf.get("target_requested_fields_only", False),
             masked_counts_bincount=cf.get("masked_counts_bincount", False),
+            fast_time_encoding=cf.get("fast_time_encoding", False),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
