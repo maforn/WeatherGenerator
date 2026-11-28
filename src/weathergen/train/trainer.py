@@ -590,6 +590,8 @@ class Trainer(TrainerBase):
             self.validate_with_ema = False
         self.ema_model = None
         if self.validate_with_ema:
+            # keep the EMA weights in pinned CPU memory (FSDP only)
+            ema_on_cpu = cf.get("ema_on_cpu", False) and cf.with_ddp and cf.with_fsdp
             meta_ema_model, _ = init_model_and_shard(
                 cf,
                 self.dataset,
@@ -599,6 +601,7 @@ class Trainer(TrainerBase):
                 devices[0],
                 cf.with_ddp,
                 cf.with_fsdp,
+                cpu_offload=ema_on_cpu,
             )
             self.ema_model = EMAModel(
                 self.model,
@@ -606,6 +609,7 @@ class Trainer(TrainerBase):
                 halflife_steps=validate_with_ema_cfg.get("ema_halflife_in_thousands", 1e-3),
                 rampup_ratio=validate_with_ema_cfg.get("ema_ramp_up_ratio", 0.09),
                 is_model_sharded=(cf.with_ddp and cf.with_fsdp),
+                on_cpu=ema_on_cpu,
             )
 
         # model (and EMA model) are initialized: let the ranks' RNGs diverge from here

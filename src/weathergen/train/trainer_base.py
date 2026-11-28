@@ -146,6 +146,10 @@ class TrainerBase:
                 print(f"Running on device {device}")
 
             backend = torch.distributed.get_default_backend_for_device(device)
+            # collectives on CPU-offloaded FSDP shards (full state dict); without FSDP nothing is
+            # offloaded
+            if cf.get("with_fsdp", False) and cf.get("ema_on_cpu", False):
+                backend = f"cpu:gloo,{device.type}:{backend}"
             torch.distributed.init_process_group(
                 backend=backend,
                 world_size=world_size,

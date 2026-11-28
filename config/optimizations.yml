@@ -61,3 +61,8 @@ skip_all_valid_filter_copy: True
 
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
+
+# EMA weights in pinned CPU memory
+# requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
+# (otherwise there is no EMA model)
+ema_on_cpu: True

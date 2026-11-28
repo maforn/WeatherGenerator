@@ -9,12 +9,15 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import gc
 import itertools
 import logging
 
 import torch
 from torch.distributed.fsdp import (
+    CPUOffloadPolicy,
     MixedPrecisionPolicy,
+    OffloadPolicy,
     fully_shard,
 )
 from torch.distributed.tensor import distribute_tensor
@@ -73,8 +76,12 @@ def init_model_and_shard(
     with_ddp,
     with_fsdp,
     overrides={},
+    cpu_offload=False,
 ):
+    """cpu_offload: with FSDP, keep the sharded parameters (and so the gradients and optimizer
+    states) in pinned CPU memory; FSDP copies them to the GPU for each all-gather."""
     model_creation_device = "meta" if with_ddp and with_fsdp else "cuda"
+    offload_policy = CPUOffloadPolicy(pin_memory=True) if cpu_offload else OffloadPolicy()
     with torch.device(model_creation_device):
         model = get_model(cf, training_mode, dataset, overrides)
 
@@ -106,6 +113,7 @@ def init_model_and_shard(
     elif with_ddp and with_fsdp:
         # with DDP *and() FSDP
         fsdp_kwargs = {
+            "offload_policy": offload_policy,
             "mp_policy": (
                 MixedPrecisionPolicy(
                     param_dtype=get_dtype(cf.mixed_precision_dtype),
@@ -166,6 +174,7 @@ def init_model_and_shard(
                     fully_shard(module, **fsdp_kwargs)
 
         full_precision_fsdp_kwargs = {
+            "offload_policy": offload_policy,
             "mp_policy": (
                 MixedPrecisionPolicy(
                     param_dtype=torch.float32,
@@ -187,7 +196,7 @@ def init_model_and_shard(
                 fully_shard(module, **full_precision_fsdp_kwargs)
 
     if with_ddp and with_fsdp:
-        fully_shard(model)
+        fully_shard(model, offload_policy=offload_policy)
         for tensor in itertools.chain(model.parameters(), model.buffers()):
             assert tensor.device == torch.device("meta")
 
@@ -199,6 +208,28 @@ def init_model_and_shard(
         for embed in model.encoder.embed_engine.embeds.values():
             torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_channels")
             torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_columns")
+
+        # FSDP moves offloaded shards to the CPU as soon as they are materialized, so they would
+        # be initialized by the CPU generator: initialize (or load) a GPU copy exactly as without
+        # offloading and copy it into the pinned CPU shards
+        if cpu_offload:
+            gpu_model, model_params = init_model_and_shard(
+                cf,
+                dataset,
+                run_id_contd,
+                mini_epoch_contd,
+                training_mode,
+                device,
+                with_ddp,
+                with_fsdp,
+                overrides,
+            )
+            model.to_empty(device="cpu")
+            model.load_state_dict(gpu_model.state_dict())
+            # FSDP modules are in reference cycles: free the GPU copy now
+            del gpu_model
+            gc.collect()
+            return model, model_params
 
     # complete initalization and load model if inference/continuing a run
     loaded_from_run_id = None
