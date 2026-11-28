@@ -72,3 +72,7 @@ ema_on_cpu: True
 # requires: FSDP (with_ddp and with_fsdp, several GPUs)
 fsdp_cpu_offload: True
 fsdp_cpu_offload_num_threads: 16
+
+# data loader: the sampler drops its reference to each batch right after yielding it, so a
+# worker does not keep its previous batch while it builds the next one
+release_yielded_batch: True
