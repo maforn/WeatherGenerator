@@ -18,6 +18,10 @@ decoder_gather_after_kv_projection: True
 # keep the source tokens on the GPU in the mixed-precision dtype, as the embedding uses them
 source_tokens_in_mixed_precision: True
 
+# keep the source tokens in pinned CPU memory; the embedding copies them to the GPU when it
+# runs (also in the recompute), so no GPU copy of the input batch is kept through the step
+source_tokens_on_cpu: True
+
 # one checkpoint around each local-assimilation chunk, inside the baseline's checkpoint of
 # the whole local assimilation (one more local forward)
 ae_local_checkpoint_outer: True

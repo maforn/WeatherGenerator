@@ -391,7 +391,9 @@ class NumericsStep:
             if self.cf.get("source_tokens_in_mixed_precision", False)
             else None
         )
-        batch.to_device(self.trainer.device, source_dtype)
+        batch.to_device(
+            self.trainer.device, source_dtype, self.cf.get("source_tokens_on_cpu", False)
+        )
 
         self.trainer.model.train()
         apply_fct_to_blocks(self.trainer.model, self.cf.freeze_modules, set_to_eval)
