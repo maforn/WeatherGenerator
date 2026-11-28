@@ -44,3 +44,7 @@ decoder_num_chunks: 2
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
+
+# data loader: each of the two target tokenizer calls computes only the fields its caller
+# uses (values or coordinates)
+target_requested_fields_only: True
