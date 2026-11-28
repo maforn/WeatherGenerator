@@ -34,6 +34,10 @@ ae_local_checkpoint_outer: True
 # 4 measured on the lowres operan config)
 embed_num_chunks: 4
 
+# with embed_num_chunks > 1: one checkpoint per chunk of patches, patch embedding included, so
+# the backward rebuilds one chunk at a time
+embed_checkpoint_per_chunk: True
+
 # copy the embedded tokens into cell order with index_copy_ (1D index) instead of scatter_
 embed_index_copy: True
 
