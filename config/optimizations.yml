@@ -72,3 +72,7 @@ ema_on_cpu: True
 # requires: FSDP (with_ddp and with_fsdp, several GPUs)
 fsdp_cpu_offload: True
 fsdp_cpu_offload_num_threads: 16
+
+# the LayerNorm that fe_layer_norm_after_blocks inserts returns its input dtype (bf16) instead
+# of float32 under autocast, so the forecast engine's latent stays bf16 after it
+fe_layer_norm_in_input_dtype: True

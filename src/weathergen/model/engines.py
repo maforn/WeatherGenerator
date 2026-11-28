@@ -743,7 +743,13 @@ class ForecastingEngine(torch.nn.Module):
                 )
                 # Optionally, add LayerNorm after i-th layer
                 if i in self.cf.get("fe_layer_norm_after_blocks", []):
-                    self.fe_blocks.append(KwargLayerNorm(_inner_dim, elementwise_affine=False))
+                    self.fe_blocks.append(
+                        KwargLayerNorm(
+                            _inner_dim,
+                            elementwise_affine=False,
+                            in_input_dtype=self.cf.get("fe_layer_norm_in_input_dtype", False),
+                        )
+                    )
 
         def init_weights_final(m):
             if isinstance(m, torch.nn.Linear):

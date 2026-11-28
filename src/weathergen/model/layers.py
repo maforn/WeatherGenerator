@@ -50,14 +50,22 @@ class KwargLayerNorm(torch.nn.Module):
 
     Lets a plain normalization layer share the uniform call signature used for MLP/attention
     blocks in a checkpointed ModuleList, instead of being special-cased by isinstance checks.
+
+    in_input_dtype: return the dtype of the input. Under autocast, ``layer_norm`` has a float32
+    cast policy, so a bfloat16 input comes back float32; in the forecast engine's residual
+    stream that promotes every later tensor to float32 (a bfloat16 + float32 add is float32).
+    The norm itself still computes in float32; only its result is cast back. Same parameters
+    and state dict either way.
     """
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, in_input_dtype: bool = False, **kwargs):
         super().__init__()
         self.norm = torch.nn.LayerNorm(*args, **kwargs)
+        self.in_input_dtype = in_input_dtype
 
     def forward(self, x, **kwargs):
-        return self.norm(x)
+        out = self.norm(x)
+        return out.to(x.dtype) if self.in_input_dtype else out
 
 
 class MLP(torch.nn.Module):
