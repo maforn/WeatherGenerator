@@ -7,6 +7,10 @@
 # (forecast engine and local assimilation)
 checkpoint_per_block: True
 
+# with checkpoint_per_block: this many attention + MLP blocks share one forecast-engine
+# checkpoint (off when missing: 1)
+fe_blocks_per_checkpoint: 2
+
 # one checkpoint per forecast step around the forecast engine (non-diffusion path): only the
 # step input is kept until the backward (one more forecast-engine forward per step)
 fe_checkpoint_per_step: True
