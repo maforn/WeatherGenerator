@@ -106,6 +106,10 @@ ATOL = 1e-8
 ATOL_SCALE = float(os.environ.get("WEATHERGEN_NUMERICS_ATOL_SCALE", "1e-3"))
 # norm check: ||a - e|| / ||e|| <= L2_TOL for each tensor with ||e|| > 0
 L2_TOL = float(os.environ.get("WEATHERGEN_NUMERICS_L2_TOL", "1e-2"))
+# config options merged into the stored reference config when re-running, as a space-separated
+# dotlist (e.g. "checkpoint_per_block=True"): checks that an opt-in technique leaves the
+# forward/backward numerics of the baseline reference unchanged
+RERUN_OPTIONS = os.environ.get("WEATHERGEN_NUMERICS_OPTIONS", "").split()
 
 # all trainable parameters are re-drawn for the reference (see NumericsStep.reinit_params) so that
 # no path is switched off by a zero initialisation; weights of NORMS are drawn around one.
@@ -382,7 +386,12 @@ class NumericsStep:
         """
         state = self.computed_state()
         batch = torch.load(io.BytesIO(batch_bytes), weights_only=False)
-        batch.to_device(self.trainer.device)
+        source_dtype = (
+            self.trainer.mixed_precision_dtype
+            if self.cf.get("source_tokens_in_mixed_precision", False)
+            else None
+        )
+        batch.to_device(self.trainer.device, source_dtype)
 
         self.trainer.model.train()
         apply_fct_to_blocks(self.trainer.model, self.cf.freeze_modules, set_to_eval)
@@ -584,7 +593,10 @@ def rerun(technique: str, ref_dir: Path) -> dict[str, dict[str, torch.Tensor]]:
     """Run the step on the current code from the reference config, batch and weights."""
     inputs = torch.load(ref_dir / technique / "inputs.pt", weights_only=False)
     with _isolated_shared_dir(), _deterministic_kernels(inputs["deterministic"]):
-        step = NumericsStep(OmegaConf.create(inputs["config"]), technique)
+        cfg = OmegaConf.merge(
+            OmegaConf.create(inputs["config"]), OmegaConf.from_dotlist(RERUN_OPTIONS)
+        )
+        step = NumericsStep(cfg, technique)
         step.load_state_dicts(inputs["state_dicts"])
         return step.run(inputs["batch"])
 
