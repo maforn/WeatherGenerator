@@ -53,11 +53,17 @@ def _inverse_point_order(idxs_cells, coords: torch.Tensor) -> torch.Tensor | Non
 
 class TokenizerMasking(Tokenizer):
     def __init__(
-        self, healpix_level: int, masker: Masker, target_requested_fields_only: bool = False
+        self,
+        healpix_level: int,
+        masker: Masker,
+        target_requested_fields_only: bool = False,
+        masked_counts_bincount: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
         self.target_requested_fields_only = target_requested_fields_only
+        # count the masked tokens and points per cell with one bincount
+        self.masked_counts_bincount = masked_counts_bincount
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -174,6 +180,7 @@ class TokenizerMasking(Tokenizer):
             time_win,
             self.hpy_verts_rots_source[-1],
             encode_times_source,
+            counts_bincount=self.masked_counts_bincount,
         )
 
         return (source_tokens_cells, source_tokens_lens)
@@ -208,6 +215,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_nctrs_target,
             encode_times_target,
             need_values=not self.target_requested_fields_only,
+            counts_bincount=self.masked_counts_bincount,
         )
 
         # the raw times and coords, and the order of the points, are what output writing needs,
@@ -245,6 +253,7 @@ class TokenizerMasking(Tokenizer):
             self.hpy_nctrs_target,
             encode_times_target,
             need_coords=not self.target_requested_fields_only,
+            counts_bincount=self.masked_counts_bincount,
         )
 
         return (data, datetimes, coords, _inverse_point_order(idxs_cells, coords))

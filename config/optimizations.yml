@@ -52,3 +52,6 @@ target_requested_fields_only: True
 # data loader: when every row is valid (NaN filter) or in the time window (obs), keep views
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
+
+# data loader: count the masked tokens and points per cell with one bincount
+masked_counts_bincount: True
