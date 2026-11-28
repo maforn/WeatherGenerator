@@ -40,3 +40,7 @@ embed_index_copy: True
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
+
+# free each step's batch, predictions, targets and loss and run gc.collect() at the end of
+# the step, before the next batch is copied to the GPU
+train_gc_collect_every_step: True

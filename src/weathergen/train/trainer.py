@@ -9,6 +9,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 import copy
+import gc
 import json
 import logging
 import time
@@ -763,6 +764,7 @@ class Trainer(TrainerBase):
 
         # training loop
         self.t_start = time.time()
+        gc_every_step = self.cf.get("train_gc_collect_every_step", False)
         for bidx, batch in self.train_batches(dataset_iter):
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
@@ -903,6 +905,13 @@ class Trainer(TrainerBase):
                 self.save_model(-1)
 
             self.cf.general.istep += 1
+
+            if gc_every_step:
+                # free this step's batch, predictions, targets and loss before the next batch is
+                # copied to the GPU: the loop variables keep them alive until the next step
+                # reassigns them, and a reference cycle until the next garbage collection
+                batch = preds = targets_and_auxs = loss = None
+                gc.collect()
 
         self.dataset.advance()
 
