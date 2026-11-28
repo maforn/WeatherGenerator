@@ -76,3 +76,7 @@ fsdp_cpu_offload_num_threads: 16
 # the LayerNorm that fe_layer_norm_after_blocks inserts returns its input dtype (bf16) instead
 # of float32 under autocast, so the forecast engine's latent stays bf16 after it
 fe_layer_norm_in_input_dtype: True
+
+# data loader: the sampler drops its reference to each batch right after yielding it, so a
+# worker does not keep its previous batch while it builds the next one
+release_yielded_batch: True
