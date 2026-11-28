@@ -66,3 +66,9 @@ masked_counts_bincount: True
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
 ema_on_cpu: True
+
+# weights, gradients and AdamW states in pinned CPU memory; the optimizer step runs on the CPU
+# with fsdp_cpu_offload_num_threads torch threads; no GradScaler (bf16 only)
+# requires: FSDP (with_ddp and with_fsdp, several GPUs)
+fsdp_cpu_offload: True
+fsdp_cpu_offload_num_threads: 16
