@@ -48,3 +48,7 @@ train_gc_collect_every_step: True
 # data loader: each of the two target tokenizer calls computes only the fields its caller
 # uses (values or coordinates)
 target_requested_fields_only: True
+
+# data loader: when every row is valid (NaN filter) or in the time window (obs), keep views
+# instead of copies; needs readers that return new arrays on every call (anemoi, obs)
+skip_all_valid_filter_copy: True
