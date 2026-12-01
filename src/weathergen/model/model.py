@@ -42,6 +42,7 @@ from weathergen.model.engines import (
     LatentState,
     TargetPredictionEngine,
     TargetPredictionEngineClassic,
+    forward_hooks_in_recompute,
 )
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.utils import get_num_parameters
@@ -798,6 +799,12 @@ class Model(torch.nn.Module):
             z_pre_norm=tokens,
         )
 
+    def _forecast_step_checkpointed(self, tokens, step, **kwargs):
+        # fe_checkpoint_per_step: the forecast engine runs once per step, see
+        # forward_hooks_in_recompute
+        forward_hooks_in_recompute(self.forecast_engine)
+        return self.forecast_engine(tokens, step, **kwargs)
+
     def forward(
         self,
         model_params: ModelParams,
@@ -904,7 +911,7 @@ class Model(torch.nn.Module):
                     # keep only the step input for the backward, which reruns this step's
                     # forecast engine (with its own checkpoints inside) before going through it
                     tokens = checkpoint(
-                        self.forecast_engine,
+                        self._forecast_step_checkpointed,
                         tokens,
                         step,
                         meta_info=fe_meta_info,

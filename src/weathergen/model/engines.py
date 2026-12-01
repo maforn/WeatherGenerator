@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
 from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
@@ -59,6 +60,22 @@ def checkpoint_layers(
     for group in groups:
         x = checkpoint(_run_layers, group, x, use_reentrant=use_reentrant, **kwargs)
     return x
+
+
+def forward_hooks_in_recompute(module: nn.Module) -> None:
+    """Call first in a function checkpointed around several FSDP modules that run more than once
+    per step (the forecast engine per step, the local engine per chunk). When the backward
+    recomputes it, FSDP skips the pre-forward hook (weight all-gather and cast of the inputs to
+    the parameter dtype) of the modules that are already in their backward from a later call,
+    so they would run on sharded weights or with float32 inputs. Setting them back to idle lets
+    the recompute run the hooks as the forward did."""
+    if torch._C._current_graph_task_id() == -1:  # not inside a backward pass
+        return
+    for m in module.modules():
+        if isinstance(m, FSDPModule):
+            state = m._get_fsdp_state()
+            if state._training_state == TrainingState.PRE_BACKWARD:
+                state._training_state = TrainingState.IDLE
 
 
 def _run_layers(layers, x, **kwargs):

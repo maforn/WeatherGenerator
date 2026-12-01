@@ -20,6 +20,7 @@ from weathergen.model.engines import (
     Local2GlobalSumEngine,
     LocalAssimilationEngine,
     QueryAggregationEngine,
+    forward_hooks_in_recompute,
 )
 
 # from weathergen.model.model import ModelParams
@@ -186,6 +187,12 @@ class EncoderModule(torch.nn.Module):
 
         return tokens, posteriors
 
+    def _ae_local_checkpointed(self, toks, cell_lens):
+        # ae_local_checkpoint_outer: the local engine runs once per chunk, see
+        # forward_hooks_in_recompute
+        forward_hooks_in_recompute(self.ae_local_engine)
+        return self.ae_local_engine(toks, cell_lens, use_reentrant=False)
+
     def assimilate_local_project_chunked(self, tokens, tokens_global, cell_lens, q_cells_lens):
         """
         Apply the local assimilation engine and then the
@@ -227,7 +234,7 @@ class EncoderModule(torch.nn.Module):
             # local assimilation model
             if local_outer:
                 toks = checkpoint(
-                    self.ae_local_engine, toks, cell_lens_cur, False, use_reentrant=False
+                    self._ae_local_checkpointed, toks, cell_lens_cur, use_reentrant=False
                 )
             else:
                 toks = self.ae_local_engine(toks, cell_lens_cur, use_reentrant=False)
