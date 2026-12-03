@@ -70,6 +70,10 @@ fast_time_encoding: True
 # all target points), which StreamData drops in training; validation and inference keep it
 skip_train_inverse_indices: True
 
+# data loader: the source tokens of a stream are written into one tensor with one gather and NaN
+# masked there, instead of a gather per field, a split into tokens and a stack (same tokens)
+source_direct_build: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
