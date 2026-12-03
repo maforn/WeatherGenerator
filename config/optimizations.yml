@@ -66,6 +66,10 @@ masked_counts_bincount: True
 # once per point (same values)
 fast_time_encoding: True
 
+# data loader: in training the target tokenizer skips the inverse point order (a cat and a sort of
+# all target points), which StreamData drops in training; validation and inference keep it
+skip_train_inverse_indices: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)

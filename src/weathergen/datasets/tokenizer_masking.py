@@ -24,6 +24,7 @@ from weathergen.datasets.tokenizer_utils import (
     tokenize_space,
     tokenize_spacetime,
 )
+from weathergen.train.utils import TRAIN
 from weathergen.utils.utils import is_stream_diagnostic
 
 
@@ -60,6 +61,7 @@ class TokenizerMasking(Tokenizer):
         target_requested_fields_only: bool = False,
         masked_counts_bincount: bool = False,
         fast_time_encoding: bool = False,
+        skip_train_inverse_indices: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -69,6 +71,8 @@ class TokenizerMasking(Tokenizer):
         self.encode_times_source = (
             encode_times_source_runs if fast_time_encoding else encode_times_source
         )
+        # no inverse point order in training, where StreamData drops it
+        self.skip_train_inverse_indices = skip_train_inverse_indices
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -190,6 +194,13 @@ class TokenizerMasking(Tokenizer):
 
         return (source_tokens_cells, source_tokens_lens)
 
+    def _inverse_order(self, idxs_cells, coords: torch.Tensor) -> torch.Tensor | None:
+        """The inverse point order, or None in training with skip_train_inverse_indices:
+        StreamData.add_target_coords and add_target_values do not keep it in training."""
+        if self.skip_train_inverse_indices and self.masker.stage == TRAIN:
+            return None
+        return _inverse_point_order(idxs_cells, coords)
+
     def get_target_coords(
         self,
         stream_info: dict,
@@ -225,7 +236,7 @@ class TokenizerMasking(Tokenizer):
 
         # the raw times and coords, and the order of the points, are what output writing needs,
         # so they come with the coords and do not require target values
-        idxs_ord_inv = _inverse_point_order(idxs_cells, coords)
+        idxs_ord_inv = self._inverse_order(idxs_cells, coords)
 
         return (datetimes, coords, coords_local, coords_per_cell, idxs_ord_inv)
 
@@ -261,4 +272,4 @@ class TokenizerMasking(Tokenizer):
             counts_bincount=self.masked_counts_bincount,
         )
 
-        return (data, datetimes, coords, _inverse_point_order(idxs_cells, coords))
+        return (data, datetimes, coords, self._inverse_order(idxs_cells, coords))
