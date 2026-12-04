@@ -905,6 +905,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 input_tokens_target = input_tokens
                 output_tokens_target = output_tokens
 
+            build_timer = io_timer(stream_name, "build source stream data")
+            build_timer.__enter__()
             for sidx, source_mask in enumerate(source_masks.masks):
                 # Map each source to its target
                 tidx = source_to_target[sidx].item()
@@ -932,9 +934,12 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 )
 
                 batch.add_source_stream(sidx, stream_name, sdata, source_masks.metadata[sidx])
+            build_timer.__exit__(None, None, None)
 
             # for t_idx, mask in enumerate(source_masks):
             input_data_target_orig = input_data_target
+            build_timer = io_timer(stream_name, "build target stream data")
+            build_timer.__enter__()
             for tidx, target_mask in enumerate(target_masks.masks):
                 # depending on the mode, the the streamdata obj to have the target mask applied to
                 # the inputs. Hence the target mask is also the source mask here.
@@ -968,6 +973,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 # also want to add the mask to the metadata
                 target_metadata.mask = target_mask
                 batch.add_target_stream(tidx, stream_name, sdata, target_metadata)
+            build_timer.__exit__(None, None, None)
 
         source_in_steps = input_steps.max().item()
         target_in_steps = np.array([tc.get("num_steps_input", 1) for _, tc in target_cfgs.items()])
@@ -1004,7 +1010,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 idx: TIndex = perms[idx_raw % perms.shape[0]]
                 idx_raw += 1
 
-                batch = self._get_batch(idx, num_forecast_steps)
+                with io_timer("batch", "get batch"):
+                    batch = self._get_batch(idx, num_forecast_steps)
 
                 # ensure the batch is valid, i.e. not completely empty and no NaN values
                 # student teacher has no classical targets

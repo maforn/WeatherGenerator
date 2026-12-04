@@ -94,6 +94,9 @@ def io_timer(stream: str, op: str) -> Generator[None]:
         return
     if MEMORY_ENABLED:
         _ensure_memory_sampler()
+        # measurement only: wall and CPU time of the block, in the same file as the memory
+        # samples (the CPU time is that of the whole process, all threads)
+        t_start, wall0, cpu0 = time.time(), time.perf_counter(), time.process_time()
     if NVTX_ENABLED:
         _nvtx_push(f"io:{stream} : {op}")
     try:
@@ -101,6 +104,19 @@ def io_timer(stream: str, op: str) -> Generator[None]:
     finally:
         if NVTX_ENABLED:
             _nvtx_pop()
+        if MEMORY_ENABLED:
+            write_record(
+                {
+                    "stream": stream,
+                    "op": op,
+                    "path": op,
+                    "t_start": t_start,
+                    "dt": time.perf_counter() - wall0,
+                    "cpu": time.process_time() - cpu0,
+                    "pid": os.getpid(),
+                    "host": _HOST,
+                }
+            )
 
 
 def _ensure_memory_sampler() -> None:
