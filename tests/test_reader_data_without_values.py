@@ -128,6 +128,9 @@ def test_anemoi_target_points_without_geoinfos_do_not_read():
 class _Stream:
     """Stand-in for a reader in collect_datasources: records which getter was used."""
 
+    # read by collect_datasources; readers get it from DataReaderBase (off by default)
+    skip_all_valid_filter_copy = False
+
     def __init__(self):
         self.stream_info = {"name": "ERA5"}
         self.calls = []
