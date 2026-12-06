@@ -88,3 +88,8 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# one checkpoint around each call of the decoder (per decoder chunk and forecast step): only
+# the call's input is kept until the backward instead of every decoder block's input, for one
+# more forward of the decoder
+decoder_checkpoint_outer: True

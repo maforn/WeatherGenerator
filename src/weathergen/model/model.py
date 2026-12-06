@@ -1266,6 +1266,20 @@ class Model(torch.nn.Module):
 
         return output
 
+    @staticmethod
+    def _decoder_checkpointed(engine, **kwargs):
+        # decoder_checkpoint_outer: the decoder runs once per chunk and forecast step, see
+        # forward_hooks_in_recompute
+        forward_hooks_in_recompute(engine)
+        return engine(**kwargs)
+
+    def _run_decoder(self, engine, **kwargs):
+        if self.cf.get("decoder_checkpoint_outer", False):
+            # keep only the decoder input for the backward, which reruns this call of the
+            # decoder (with its own checkpoints inside) before going through it
+            return checkpoint(self._decoder_checkpointed, engine, use_reentrant=False, **kwargs)
+        return engine(**kwargs)
+
     def _predict_target_tokens_chunked(
         self, engine, latent, output, latent_lens, output_lens, coordinates, latent_index=None
     ) -> torch.Tensor:
@@ -1278,7 +1292,8 @@ class Model(torch.nn.Module):
         idx_kwarg = {} if latent_index is None else {"latent_index": latent_index}
         num_chunks = self.cf.get("decoder_num_chunks", 1)
         if num_chunks <= 1:
-            return engine(
+            return self._run_decoder(
+                engine,
                 latent=latent,
                 output=output,
                 latent_lens=latent_lens,
@@ -1313,7 +1328,8 @@ class Model(torch.nn.Module):
                 chunk_latent, chunk_idx_kwarg = latent[l0:l1], {}
             else:
                 chunk_latent, chunk_idx_kwarg = latent, {"latent_index": latent_index[l0:l1]}
-            out = engine(
+            out = self._run_decoder(
+                engine,
                 latent=chunk_latent,
                 output=chunk_output,
                 latent_lens=chunk_latent_lens,
