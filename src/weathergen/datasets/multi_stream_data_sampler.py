@@ -64,6 +64,13 @@ def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
     return get_dtype(cf.mixed_precision_dtype)
 
 
+def set_loader_worker_threads(num_threads: int) -> None:
+    """In a loader worker, run torch ops on num_threads threads (PyTorch starts every worker with
+    one); 0, or outside a worker, changes nothing (loader_worker_num_threads)"""
+    if num_threads > 0 and torch.utils.data.get_worker_info() is not None:
+        torch.set_num_threads(num_threads)
+
+
 def collect_datasources(
     stream_datasets: list, idx: int, type: str, rng, with_values: bool = True
 ) -> IOReaderData:
@@ -126,6 +133,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
+        self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -943,6 +951,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         Return :
             batch of data
         """
+        set_loader_worker_threads(self.loader_worker_num_threads)
         iter_start, iter_end = self.worker_workset()
         logger.info(f"iter_start={iter_start}, iter_end={iter_end}, len={self.len}")
 
