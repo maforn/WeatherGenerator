@@ -81,6 +81,7 @@ class TokenizerMasking(Tokenizer):
         fast_time_encoding: bool = False,
         skip_train_inverse_indices: bool = False,
         source_direct_build: bool = False,
+        source_nan_to_num: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -94,6 +95,8 @@ class TokenizerMasking(Tokenizer):
         self.skip_train_inverse_indices = skip_train_inverse_indices
         # source tokens written into one tensor (see tokenize_apply_mask_source_direct)
         self.source_direct_build = source_direct_build
+        # NaN masking of those tokens with torch.nan_to_num_ (see tokenize_apply_mask_source_direct)
+        self.source_nan_to_num = source_nan_to_num
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -216,6 +219,7 @@ class TokenizerMasking(Tokenizer):
                 self.encode_times_source,
                 SOURCE_MASK_VALUE,
                 counts_bincount=self.masked_counts_bincount,
+                nan_to_num=self.source_nan_to_num,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(

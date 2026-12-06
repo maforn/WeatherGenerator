@@ -74,6 +74,10 @@ skip_train_inverse_indices: True
 # masked there, instead of a gather per field, a split into tokens and a stack (same tokens)
 source_direct_build: True
 
+# data loader (with source_direct_build): NaN masking of those tokens with one torch.nan_to_num_
+# pass instead of a boolean-mask assignment (same values)
+source_nan_to_num: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)

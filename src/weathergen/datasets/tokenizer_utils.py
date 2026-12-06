@@ -393,6 +393,7 @@ def tokenize_apply_mask_source_direct(
     enc_time,
     mask_value: float,
     counts_bincount=False,
+    nan_to_num=False,
 ):
     """
     tokenize_apply_mask_source with the tokens written into one tensor
@@ -485,7 +486,11 @@ def tokenize_apply_mask_source_direct(
     rows[:, coords_cols] = 0.0
     rows[1:, 3 + num_times : 3 + num_times + num_geo] = rdata.geoinfos
     rows[1:, 3 + num_times + num_geo :] = rdata.data
-    rows[torch.isnan(rows)] = mask_value
+    if nan_to_num:
+        # one pass, same values (infinite values stay)
+        torch.nan_to_num_(rows, nan=mask_value, posinf=float("inf"), neginf=float("-inf"))
+    else:
+        rows[torch.isnan(rows)] = mask_value
     tokens = rows.index_select(0, idxs_data)
     del rows
     tokens[:, coords_cols] = coords_local
