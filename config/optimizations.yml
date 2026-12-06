@@ -121,3 +121,7 @@ hpy_ang2pix_threads: 4
 # data loader: with hpy_sort_key, sort the points on this many threads in each worker, each on
 # whole cells after a radix sort by cell; same order
 hpy_sort_threads: 4
+
+# data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
+# the only field the tokenization reads, and with one time step no mask at all; same tokens
+tokenize_spacetime_coords_only: True

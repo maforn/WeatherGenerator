@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 
+from functools import partial
+
 import numpy as np
 import torch
 
@@ -85,6 +87,7 @@ class TokenizerMasking(Tokenizer):
         hpy_ang2pix_threads: int = 0,
         source_nan_to_num: bool = False,
         hpy_sort_threads: int = 0,
+        tokenize_spacetime_coords_only: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -106,6 +109,8 @@ class TokenizerMasking(Tokenizer):
         self.source_nan_to_num = source_nan_to_num
         # threads for the key sort of hpy_sort_key (see hpy_cell_splits), 0: no threads
         self.hpy_sort_threads = hpy_sort_threads
+        # tokenize_spacetime keeps only the coordinates of each time step
+        self.tokenize_spacetime_coords_only = tokenize_spacetime_coords_only
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -125,6 +130,8 @@ class TokenizerMasking(Tokenizer):
 
         tok_spacetime = stream_info.get("tokenize_spacetime", False)
         tok = tokenize_spacetime if tok_spacetime else tokenize_space
+        if tok_spacetime and self.tokenize_spacetime_coords_only:
+            tok = partial(tokenize_spacetime, coords_only=True)
         hl = self.healpix_level
         token_size = stream_info["token_size"]
 

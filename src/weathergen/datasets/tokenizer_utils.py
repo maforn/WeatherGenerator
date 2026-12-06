@@ -329,9 +329,11 @@ def tokenize_spacetime(
     sort_key=False,
     ang2pix_threads=0,
     sort_threads=0,
+    coords_only=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
-    separately
+    separately. With ``coords_only`` each time step keeps only its coordinates, the only field
+    tokenize_space reads (no copies of the geoinfos and data), and one time step no mask at all.
     """
 
     num_healpix_cells = 12 * 4**hl
@@ -343,11 +345,15 @@ def tokenize_spacetime(
     for _, t in enumerate(t_unique):
         # data for current time step
         mask = t == rdata.datetimes
-        # datapoints without values have no data rows
-        data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
-        rdata_cur = IOReaderData(
-            rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
-        )
+        if coords_only:
+            coords_cur = rdata.coords if len(t_unique) == 1 else rdata.coords[mask]
+            rdata_cur = IOReaderData(coords_cur, None, None, None)
+        else:
+            # datapoints without values have no data rows
+            data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
+            rdata_cur = IOReaderData(
+                rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
+            )
         idxs_cur, idxs_cur_lens = tokenize_space(
             rdata_cur,
             token_size,
