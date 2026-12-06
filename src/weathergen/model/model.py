@@ -1010,7 +1010,9 @@ class Model(torch.nn.Module):
                     "latent_state",
                     self.tokens_to_latent_state(None, tokens),
                 )
-                output = self.predict_decoders(model_params, step, tokens, source_samples, output)
+                output = self.predict_decoders(
+                    model_params, step, tokens, source_samples, output, last_step=step == final_step
+                )
 
             if "student_teacher" in self.cf.training_config.training_mode:
                 # latent predictions (raw and with SSL heads)
@@ -1119,6 +1121,7 @@ class Model(torch.nn.Module):
         batch: BatchSamples,
         output: ModelOutput,
         out_step: int | None = None,
+        last_step: bool = False,
     ) -> ModelOutput:
         """
         Compute decoder-based predictions
@@ -1186,6 +1189,9 @@ class Model(torch.nn.Module):
         )
         tokens_nbors_lens[0] = 0
 
+        # streams with a decoder, the last one makes the last decoder call (see _run_decoder)
+        decoder_streams = [s for s in self.streams.keys() if s in self.embed_target_coords]
+
         # pair with tokens from assimilation engine to obtain target tokens
         for stream_name in self.streams.keys():
             # streams without a physical decoder (forcing, or reconstruct: false JEPA-only
@@ -1251,6 +1257,7 @@ class Model(torch.nn.Module):
                         latent_lens=tokens_nbors_lens,
                         output_lens=tcs_lens,
                         coordinates=t_coords,
+                        last_call=last_step and stream_name == decoder_streams[-1],
                         **decoder_kwargs,
                     )
 
@@ -1273,8 +1280,10 @@ class Model(torch.nn.Module):
         forward_hooks_in_recompute(engine)
         return engine(latent=latent, output=output, **kwargs)
 
-    def _run_decoder(self, engine, latent, output, **kwargs):
-        if self.cf.get("decoder_checkpoint_outer", False):
+    def _run_decoder(self, engine, latent, output, last_call=False, **kwargs):
+        # not for the last decoder call of the forward: the backward starts with it, so its
+        # recompute would come right away and save nothing
+        if self.cf.get("decoder_checkpoint_outer", False) and not last_call:
             # keep only the decoder input for the backward, which reruns this call of the
             # decoder (with its own checkpoints inside) before going through it; the tensors
             # are positional because checkpoint keeps the CUDA RNG state (dropout) only for those
@@ -1284,7 +1293,15 @@ class Model(torch.nn.Module):
         return engine(latent=latent, output=output, **kwargs)
 
     def _predict_target_tokens_chunked(
-        self, engine, latent, output, latent_lens, output_lens, coordinates, latent_index=None
+        self,
+        engine,
+        latent,
+        output,
+        latent_lens,
+        output_lens,
+        coordinates,
+        latent_index=None,
+        last_call=False,
     ) -> torch.Tensor:
         """Run the target prediction engine over contiguous groups of decoder cells.
 
@@ -1302,6 +1319,7 @@ class Model(torch.nn.Module):
                 latent_lens=latent_lens,
                 output_lens=output_lens,
                 coordinates=coordinates,
+                last_call=last_call,
                 **idx_kwarg,
             )
 
@@ -1338,6 +1356,7 @@ class Model(torch.nn.Module):
                 latent_lens=chunk_latent_lens,
                 output_lens=chunk_output_lens,
                 coordinates=chunk_coords,
+                last_call=last_call and i == num_chunks - 1,
                 **chunk_idx_kwarg,
             )
             outs.append(out[:0] if is_empty else out)

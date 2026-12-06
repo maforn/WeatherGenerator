@@ -12,7 +12,8 @@
 A stand-in decoder with a checkpoint and dropout per block, as TargetPredictionEngineClassic,
 runs through Model._run_decoder with the option off and on: the outputs and the gradients of
 the inputs and weights must be the same bytes, and with the option on the backward reruns the
-decoder once more (the outer recompute) before the per-block recomputes. The input tensors must
+decoder once more (the outer recompute) before the per-block recomputes, except for the last
+decoder call of the forward. The input tensors must
 reach checkpoint as positional arguments: it keeps the CUDA RNG state (dropout) only for those.
 """
 
@@ -42,7 +43,7 @@ class Decoder(torch.nn.Module):
         return x
 
 
-def run(outer):
+def run(outer, last_call=False):
     torch.manual_seed(0)
     decoder = Decoder()
     latent = torch.randn(4, 16, requires_grad=True)
@@ -51,7 +52,7 @@ def run(outer):
         cf=OmegaConf.create({"decoder_checkpoint_outer": outer}),
         _decoder_checkpointed=Model._decoder_checkpointed,
     )
-    out = Model._run_decoder(model, decoder, latent=latent, output=output)
+    out = Model._run_decoder(model, decoder, latent=latent, output=output, last_call=last_call)
     out.square().sum().backward()
     grads = [latent.grad, output.grad] + [p.grad for p in decoder.parameters()]
     return out, grads, decoder.calls
@@ -68,6 +69,8 @@ def test_same_outputs_and_gradients():
 def test_backward_reruns_the_decoder():
     assert run(False)[2] == 1
     assert run(True)[2] == 2
+    # the last decoder call of the forward is not checkpointed
+    assert run(True, last_call=True)[2] == 1
 
 
 def test_tensors_are_positional(monkeypatch):
