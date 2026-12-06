@@ -54,6 +54,12 @@ logger = logging.getLogger(__name__)
 type StreamName = str
 
 
+def _cat_unless_one(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """torch.cat, but one tensor is returned as it is: cat would copy it (target_coords_no_copy),
+    and the checkpoint of the coordinate embedding keeps that copy alive for the backward"""
+    return tensors[0] if len(tensors) == 1 else torch.cat(tensors)
+
+
 class ModelOutput:
     """
     Representation of model output
@@ -1202,7 +1208,10 @@ class Model(torch.nn.Module):
                 for i_b in range(batch_size)
             ]
             t_coords_lens = [len(t) for t in t_coords]
-            t_coords = torch.cat(t_coords)
+            if self.cf.get("target_coords_no_copy", False):
+                t_coords = _cat_unless_one(t_coords)
+            else:
+                t_coords = torch.cat(t_coords)
 
             if len(t_coords) == 0:
                 continue

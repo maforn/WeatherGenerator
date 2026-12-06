@@ -93,3 +93,7 @@ release_yielded_batch: True
 # the call's input is kept until the backward instead of every decoder block's input, for one
 # more forward of the decoder
 decoder_checkpoint_outer: True
+
+# target coordinates of a batch with one sample are used as they are, not copied by a torch.cat
+# that the checkpoint of the coordinate embedding keeps alive for the backward (same values)
+target_coords_no_copy: True
