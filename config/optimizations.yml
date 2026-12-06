@@ -63,6 +63,10 @@ skip_all_valid_filter_copy: True
 # arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
 obs_columns_take: True
 
+# data loader: with obs_columns_take, split the columns on this many threads in each worker, each on
+# a range of rows; same arrays
+obs_columns_take_threads: 4
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 

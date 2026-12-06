@@ -316,6 +316,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
                 ds.obs_columns_take = cf.get("obs_columns_take", False)
+                ds.obs_columns_take_threads = cf.get("obs_columns_take_threads", 0)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
