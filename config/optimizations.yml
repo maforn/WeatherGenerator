@@ -88,3 +88,7 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# target coordinates of a batch with one sample are used as they are, not copied by a torch.cat
+# that the checkpoint of the coordinate embedding keeps alive for the backward (same values)
+target_coords_no_copy: True
