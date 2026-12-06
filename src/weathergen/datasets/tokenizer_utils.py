@@ -136,13 +136,25 @@ def encode_times_target(times, time_win) -> torch.tensor:
     return time_tensor + 0.5
 
 
-def hpy_cell_splits(coords: torch.tensor, hl: int):
+def _lexsort_cell_theta(thetas: np.typing.NDArray, cells: np.typing.NDArray) -> np.typing.NDArray:
+    """``np.lexsort((thetas, cells))`` for float32 thetas and cells below 2**32 (hl <= 14): one
+    stable argsort of one uint64 key, the cell in the high bits and the bits of theta, made
+    order-preserving, in the low bits (``+ 0`` turns -0.0, equal to 0.0 for lexsort, into 0.0).
+    NaN coordinates give cell -1, which the bincount of hpy_cell_splits rejects either way.
+    """
+    bits = (thetas + np.float32(0)).view(np.uint32)
+    bits = np.where(bits >> 31, ~bits, bits | np.uint32(0x80000000))
+    return np.argsort((cells.astype(np.uint64) << np.uint64(32)) | bits, kind="stable")
+
+
+def hpy_cell_splits(coords: torch.tensor, hl: int, sort_key: bool = False):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
     One ``np.lexsort((theta, cell_id))`` groups points by cell and orders them
     by theta within each cell. That matches a stable sort by cell and then a
     stable sort by theta per cell, because ``lexsort`` is stable and uses the
-    last key as the primary one.
+    last key as the primary one. ``sort_key`` gives the same order with one sort of one key
+    (_lexsort_cell_theta), about twice as fast.
 
     Returns
       idxs_ord : indices into thetas,phis,posr3, grouped by ascending healpix cell and
@@ -154,14 +166,22 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
     hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
 
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
-    idxs_ord = np.lexsort((thetas_np, hpy_idxs))
+    if sort_key and thetas_np.dtype == np.float32:
+        idxs_ord = _lexsort_cell_theta(thetas_np, hpy_idxs)
+    else:
+        idxs_ord = np.lexsort((thetas_np, hpy_idxs))
     counts = np.bincount(hpy_idxs, minlength=12 * 4**hl)
 
     return idxs_ord, counts
 
 
 def hpy_splits(
-    coords: torch.Tensor, hl: int, token_size: int, pad_tokens: bool, offset_step: int = 0
+    coords: torch.Tensor,
+    hl: int,
+    token_size: int,
+    pad_tokens: bool,
+    offset_step: int = 0,
+    sort_key: bool = False,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -181,7 +201,7 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl)
+    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, sort_key)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -234,11 +254,14 @@ def tokenize_space(
     hl,
     pad_tokens=True,
     offset_step=0,
+    sort_key=False,
 ):
     """Process one window into tokens"""
 
     # idx_ord_lens is length is number of tokens per healpix cell
-    idxs_ord, idxs_ord_lens = hpy_splits(rdata.coords, hl, token_size, pad_tokens, offset_step)
+    idxs_ord, idxs_ord_lens = hpy_splits(
+        rdata.coords, hl, token_size, pad_tokens, offset_step, sort_key
+    )
 
     return idxs_ord, idxs_ord_lens
 
@@ -248,6 +271,7 @@ def tokenize_spacetime(
     token_size,
     hl,
     pad_tokens=True,
+    sort_key=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately
@@ -267,7 +291,9 @@ def tokenize_spacetime(
         rdata_cur = IOReaderData(
             rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
         )
-        idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
+        idxs_cur, idxs_cur_lens = tokenize_space(
+            rdata_cur, token_size, hl, pad_tokens, offset_step, sort_key
+        )
 
         # collect data for all time steps
         idxs_cells = [t + tc for t, tc in zip(idxs_cells, idxs_cur, strict=True)]

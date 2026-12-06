@@ -88,3 +88,7 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# data loader: order the points of each healpix cell (hpy_cell_splits) with one stable sort of
+# one uint64 key instead of np.lexsort of two keys; same order, about twice as fast
+hpy_sort_key: True

@@ -81,6 +81,7 @@ class TokenizerMasking(Tokenizer):
         fast_time_encoding: bool = False,
         skip_train_inverse_indices: bool = False,
         source_direct_build: bool = False,
+        hpy_sort_key: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -94,6 +95,8 @@ class TokenizerMasking(Tokenizer):
         self.skip_train_inverse_indices = skip_train_inverse_indices
         # source tokens written into one tensor (see tokenize_apply_mask_source_direct)
         self.source_direct_build = source_direct_build
+        # order the points of each healpix cell with one sort of one key (see hpy_cell_splits)
+        self.hpy_sort_key = hpy_sort_key
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -124,7 +127,7 @@ class TokenizerMasking(Tokenizer):
                 continue
             # tokenize data
             idxs_cells, idxs_cells_lens = tok(
-                readerdata_to_torch(rdata), token_size, hl, pad_tokens
+                readerdata_to_torch(rdata), token_size, hl, pad_tokens, sort_key=self.hpy_sort_key
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 
