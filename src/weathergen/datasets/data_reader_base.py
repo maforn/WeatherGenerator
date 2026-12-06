@@ -12,6 +12,7 @@ from abc import abstractmethod
 from dataclasses import dataclass
 
 import numpy as np
+import torch
 from numpy import datetime64, timedelta64
 from numpy.typing import NDArray
 
@@ -315,6 +316,7 @@ class DataReaderBase(metaclass=ABCMeta):
     obs_read_window_rows = False
     obs_columns_take = False
     normalize_geoinfos_in_place = False
+    reader_torch_ops = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
@@ -582,6 +584,7 @@ class DataReaderBase(metaclass=ABCMeta):
         mean: NDArray[np.floating],
         stdev: NDArray[np.floating],
         name: str,
+        torch_ops: bool = False,
     ) -> NDArray[DType]:
         """
         Helper function to normalize data
@@ -598,6 +601,8 @@ class DataReaderBase(metaclass=ABCMeta):
             standard deviation values for channels
         name :
             name of the data (for error messages)
+        torch_ops :
+            in-place path as torch ops, on the torch threads (reader_torch_ops)
 
         Returns
         -------
@@ -616,8 +621,12 @@ class DataReaderBase(metaclass=ABCMeta):
         std_vec = np.asarray(stdev)[idx_arr]
 
         if mean_vec.dtype == data.dtype and std_vec.dtype == data.dtype:
-            data -= mean_vec
-            data /= std_vec
+            if torch_ops and data.flags.writeable:
+                data_t = torch.from_numpy(data)
+                data_t.sub_(torch.from_numpy(mean_vec)).div_(torch.from_numpy(std_vec))
+            else:
+                data -= mean_vec
+                data /= std_vec
             return data
 
         # Mixed dtypes (float32 data, float64 stats of other readers): promote the same
@@ -723,7 +732,9 @@ class DataReaderBase(metaclass=ABCMeta):
         -------
         Normalized source data
         """
-        return self._normalize(source, self.source_idx, self.mean, self.stdev, "source")
+        return self._normalize(
+            source, self.source_idx, self.mean, self.stdev, "source", self.reader_torch_ops
+        )
 
     def normalize_target_channels(self, target: NDArray[DType]) -> NDArray[DType]:
         """
@@ -738,7 +749,9 @@ class DataReaderBase(metaclass=ABCMeta):
         -------
         Normalized target data
         """
-        return self._normalize(target, self.target_idx, self.mean, self.stdev, "target")
+        return self._normalize(
+            target, self.target_idx, self.mean, self.stdev, "target", self.reader_torch_ops
+        )
 
     def denormalize_source_channels(self, source: NDArray[DType]) -> NDArray[DType]:
         """
