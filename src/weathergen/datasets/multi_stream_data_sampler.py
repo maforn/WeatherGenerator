@@ -315,6 +315,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 with io_timer(stream_name, f"reader construction ({ds_type})"):
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
+                ds.obs_columns_take = cf.get("obs_columns_take", False)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
