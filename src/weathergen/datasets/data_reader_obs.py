@@ -299,23 +299,36 @@ class DataReaderObs(DataReaderBase):
 
         start_row = self.indices_start[idx]
         end_row = self.indices_end[idx]
+        sname = self.stream_info["name"]
+        t_win = self.time_window_handler.window(idx)
+
+        datetimes = None
+        if self.obs_read_window_rows:
+            # the dates first: when the rows in the window come first (time-ordered streams),
+            # only those rows are read, and the time mask below keeps all of them
+            with io_timer(sname, "obs _get : read dates"):
+                datetimes = self.dt[start_row:end_row][:, 0]
+            in_window = np.logical_and(datetimes >= t_win.start, datetimes < t_win.end)
+            num_rows = int(in_window.sum())
+            if in_window[:num_rows].all():
+                end_row = start_row + num_rows
+                datetimes = datetimes[:num_rows]
 
         # One row slice: chunks are (nrows, all_columns), so three oindex calls
         # would decompress the same chunks three times. Values match oindex.
-        sname = self.stream_info["name"]
         with io_timer(sname, "obs _get : read block"):
             block = np.asarray(self.data[start_row:end_row])
         with io_timer(sname, "obs _get : split columns"):
             coords, geoinfos, data = _columns_from_block(
                 block, self.coords_idx, self.geoinfo_idx, channels_idx
             )
-        with io_timer(sname, "obs _get : read dates"):
-            datetimes = self.dt[start_row:end_row][:, 0]
+        if datetimes is None:
+            with io_timer(sname, "obs _get : read dates"):
+                datetimes = self.dt[start_row:end_row][:, 0]
 
         # indices_start, indices_end above work with [t_start, t_end] and violate
         # our convention [t_start, t_end) where endpoint is excluded
         # compute mask to enforce it
-        t_win = self.time_window_handler.window(idx)
         t_mask = np.logical_and(datetimes >= t_win.start, datetimes < t_win.end)
         if self.skip_all_valid_filter_copy and t_mask.all():
             t_mask = slice(None)  # every row is in the window: views instead of copies

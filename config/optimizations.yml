@@ -59,6 +59,11 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: obs streams read only the rows of the time window when they come first in the
+# block (time-ordered streams; the block ends with the rows at the window end); same arrays. With
+# skip_all_valid_filter_copy the time mask then copies nothing
+obs_read_window_rows: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
