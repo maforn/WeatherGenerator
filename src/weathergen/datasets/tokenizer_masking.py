@@ -83,6 +83,7 @@ class TokenizerMasking(Tokenizer):
         source_direct_build: bool = False,
         hpy_sort_key: bool = False,
         hpy_ang2pix_threads: int = 0,
+        source_nan_to_num: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -100,6 +101,8 @@ class TokenizerMasking(Tokenizer):
         self.hpy_sort_key = hpy_sort_key
         # threads for the healpix cell ids of the points (see hpy_cell_splits), 0: no threads
         self.hpy_ang2pix_threads = hpy_ang2pix_threads
+        # NaN masking of those tokens with torch.nan_to_num_ (see tokenize_apply_mask_source_direct)
+        self.source_nan_to_num = source_nan_to_num
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -227,6 +230,7 @@ class TokenizerMasking(Tokenizer):
                 self.encode_times_source,
                 SOURCE_MASK_VALUE,
                 counts_bincount=self.masked_counts_bincount,
+                nan_to_num=self.source_nan_to_num,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(
