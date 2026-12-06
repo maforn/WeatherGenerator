@@ -1267,18 +1267,21 @@ class Model(torch.nn.Module):
         return output
 
     @staticmethod
-    def _decoder_checkpointed(engine, **kwargs):
+    def _decoder_checkpointed(engine, latent, output, **kwargs):
         # decoder_checkpoint_outer: the decoder runs once per chunk and forecast step, see
         # forward_hooks_in_recompute
         forward_hooks_in_recompute(engine)
-        return engine(**kwargs)
+        return engine(latent=latent, output=output, **kwargs)
 
-    def _run_decoder(self, engine, **kwargs):
+    def _run_decoder(self, engine, latent, output, **kwargs):
         if self.cf.get("decoder_checkpoint_outer", False):
             # keep only the decoder input for the backward, which reruns this call of the
-            # decoder (with its own checkpoints inside) before going through it
-            return checkpoint(self._decoder_checkpointed, engine, use_reentrant=False, **kwargs)
-        return engine(**kwargs)
+            # decoder (with its own checkpoints inside) before going through it; the tensors
+            # are positional because checkpoint keeps the CUDA RNG state (dropout) only for those
+            return checkpoint(
+                self._decoder_checkpointed, engine, latent, output, use_reentrant=False, **kwargs
+            )
+        return engine(latent=latent, output=output, **kwargs)
 
     def _predict_target_tokens_chunked(
         self, engine, latent, output, latent_lens, output_lens, coordinates, latent_index=None

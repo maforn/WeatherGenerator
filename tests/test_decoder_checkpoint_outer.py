@@ -12,7 +12,8 @@
 A stand-in decoder with a checkpoint and dropout per block, as TargetPredictionEngineClassic,
 runs through Model._run_decoder with the option off and on: the outputs and the gradients of
 the inputs and weights must be the same bytes, and with the option on the backward reruns the
-decoder once more (the outer recompute) before the per-block recomputes.
+decoder once more (the outer recompute) before the per-block recomputes. The input tensors must
+reach checkpoint as positional arguments: it keeps the CUDA RNG state (dropout) only for those.
 """
 
 import types
@@ -21,6 +22,7 @@ import torch
 from omegaconf import OmegaConf
 from torch.utils.checkpoint import checkpoint
 
+import weathergen.model.model as model_module
 from weathergen.model.model import Model
 
 
@@ -66,3 +68,15 @@ def test_same_outputs_and_gradients():
 def test_backward_reruns_the_decoder():
     assert run(False)[2] == 1
     assert run(True)[2] == 2
+
+
+def test_tensors_are_positional(monkeypatch):
+    positional = []
+
+    def recording_checkpoint(fn, *args, **kwargs):
+        positional.extend(args)
+        return checkpoint(fn, *args, **kwargs)
+
+    monkeypatch.setattr(model_module, "checkpoint", recording_checkpoint)
+    run(True)
+    assert sum(isinstance(a, torch.Tensor) for a in positional) == 2
