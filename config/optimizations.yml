@@ -72,6 +72,10 @@ obs_columns_take: True
 # one thread)
 loader_worker_num_threads: 4
 
+# data loader: normalize the geoinfos of all channels at once, in place, when they and their
+# statistics have the same dtype (same values as the loop over channels)
+normalize_geoinfos_in_place: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 

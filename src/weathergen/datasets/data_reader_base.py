@@ -314,6 +314,7 @@ class DataReaderBase(metaclass=ABCMeta):
     skip_all_valid_filter_copy = False
     obs_read_window_rows = False
     obs_columns_take = False
+    normalize_geoinfos_in_place = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
@@ -696,6 +697,12 @@ class DataReaderBase(metaclass=ABCMeta):
         """
 
         assert geoinfos.shape[-1] == len(self.geoinfo_idx), "incorrect number of geoinfo channels"
+        mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
+        if self.normalize_geoinfos_in_place and geoinfos.dtype == mean.dtype == stdev.dtype:
+            # all channels at once with the same float operations as the loop below
+            geoinfos -= mean
+            geoinfos /= np.where(np.isclose(stdev, 0), 1.0, stdev)
+            return geoinfos
         for i, _ in enumerate(self.geoinfo_idx):
             # for constant fields, just center the data (resulting in 0s after subtracting mean)
             stdev = 1.0 if np.isclose(self.stdev_geoinfo[i], 0) else self.stdev_geoinfo[i]
