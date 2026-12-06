@@ -154,6 +154,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             hpy_sort_key=cf.get("hpy_sort_key", False),
             hpy_ang2pix_threads=cf.get("hpy_ang2pix_threads", 0),
             source_nan_to_num=cf.get("source_nan_to_num", False),
+            hpy_sort_threads=cf.get("hpy_sort_threads", 0),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))

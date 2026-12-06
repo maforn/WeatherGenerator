@@ -84,6 +84,7 @@ class TokenizerMasking(Tokenizer):
         hpy_sort_key: bool = False,
         hpy_ang2pix_threads: int = 0,
         source_nan_to_num: bool = False,
+        hpy_sort_threads: int = 0,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -103,6 +104,8 @@ class TokenizerMasking(Tokenizer):
         self.hpy_ang2pix_threads = hpy_ang2pix_threads
         # NaN masking of those tokens with torch.nan_to_num_ (see tokenize_apply_mask_source_direct)
         self.source_nan_to_num = source_nan_to_num
+        # threads for the key sort of hpy_sort_key (see hpy_cell_splits), 0: no threads
+        self.hpy_sort_threads = hpy_sort_threads
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -139,6 +142,7 @@ class TokenizerMasking(Tokenizer):
                 pad_tokens,
                 sort_key=self.hpy_sort_key,
                 ang2pix_threads=self.hpy_ang2pix_threads,
+                sort_threads=self.hpy_sort_threads,
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 
