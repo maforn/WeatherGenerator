@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pandas as pd
 import torch
@@ -136,13 +138,25 @@ def encode_times_target(times, time_win) -> torch.tensor:
     return time_tensor + 0.5
 
 
-def hpy_cell_splits(coords: torch.tensor, hl: int):
+def _ang2pix_threads(nside, thetas, phis, num_threads):
+    """``ang2pix(nside, thetas, phis, nest=True)`` on ``num_threads`` chunks at once. The ufunc
+    works per point and releases the GIL, so the cell ids are the same."""
+    bounds = np.linspace(0, len(thetas), num_threads + 1).astype(int)
+    with ThreadPoolExecutor(num_threads) as pool:
+        parts = pool.map(
+            lambda a, b: ang2pix(nside, thetas[a:b], phis[a:b], nest=True), bounds[:-1], bounds[1:]
+        )
+        return np.concatenate(list(parts))
+
+
+def hpy_cell_splits(coords: torch.tensor, hl: int, ang2pix_threads: int = 0):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
     One ``np.lexsort((theta, cell_id))`` groups points by cell and orders them
     by theta within each cell. That matches a stable sort by cell and then a
     stable sort by theta per cell, because ``lexsort`` is stable and uses the
-    last key as the primary one.
+    last key as the primary one. With ``ang2pix_threads`` > 1 the cell ids are computed on that
+    many threads (_ang2pix_threads).
 
     Returns
       idxs_ord : indices into thetas,phis,posr3, grouped by ascending healpix cell and
@@ -151,7 +165,10 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
         np.split(idxs_ord, np.cumsum(counts)) recovers the per cell indices
     """
     thetas, phis = theta_phi_to_standard_coords(coords)
-    hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
+    if ang2pix_threads > 1:
+        hpy_idxs = _ang2pix_threads(2**hl, thetas, phis, ang2pix_threads)
+    else:
+        hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
 
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
     idxs_ord = np.lexsort((thetas_np, hpy_idxs))
@@ -161,7 +178,12 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
 
 
 def hpy_splits(
-    coords: torch.Tensor, hl: int, token_size: int, pad_tokens: bool, offset_step: int = 0
+    coords: torch.Tensor,
+    hl: int,
+    token_size: int,
+    pad_tokens: bool,
+    offset_step: int = 0,
+    ang2pix_threads: int = 0,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -181,7 +203,7 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl)
+    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, ang2pix_threads)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -234,11 +256,14 @@ def tokenize_space(
     hl,
     pad_tokens=True,
     offset_step=0,
+    ang2pix_threads=0,
 ):
     """Process one window into tokens"""
 
     # idx_ord_lens is length is number of tokens per healpix cell
-    idxs_ord, idxs_ord_lens = hpy_splits(rdata.coords, hl, token_size, pad_tokens, offset_step)
+    idxs_ord, idxs_ord_lens = hpy_splits(
+        rdata.coords, hl, token_size, pad_tokens, offset_step, ang2pix_threads
+    )
 
     return idxs_ord, idxs_ord_lens
 
@@ -248,6 +273,7 @@ def tokenize_spacetime(
     token_size,
     hl,
     pad_tokens=True,
+    ang2pix_threads=0,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately
@@ -267,7 +293,9 @@ def tokenize_spacetime(
         rdata_cur = IOReaderData(
             rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
         )
-        idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
+        idxs_cur, idxs_cur_lens = tokenize_space(
+            rdata_cur, token_size, hl, pad_tokens, offset_step, ang2pix_threads
+        )
 
         # collect data for all time steps
         idxs_cells = [t + tc for t, tc in zip(idxs_cells, idxs_cur, strict=True)]
