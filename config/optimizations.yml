@@ -88,3 +88,7 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
+# the only field the tokenization reads, and with one time step no mask at all; same tokens
+tokenize_spacetime_coords_only: True
