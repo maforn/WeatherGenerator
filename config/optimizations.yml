@@ -68,6 +68,10 @@ obs_read_window_rows: True
 # arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
 obs_columns_take: True
 
+# data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
+# one thread)
+loader_worker_num_threads: 4
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
