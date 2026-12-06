@@ -9,6 +9,7 @@
 
 import datetime
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import override
 
@@ -28,12 +29,31 @@ from weathergen.utils.io_timing import io_timer
 _logger = logging.getLogger(__name__)
 
 
+def _take_columns_threads(block: npt.NDArray, idx, num_threads: int) -> npt.NDArray:
+    """np.take(block, idx, axis=1) on num_threads ranges of rows at once (it releases the GIL)"""
+    # the IndexError of np.take for a bad column, and no negative columns for mode="clip"
+    idx = np.arange(block.shape[1])[idx]
+    out = np.empty((block.shape[0], len(idx)), dtype=block.dtype)
+    bounds = np.linspace(0, block.shape[0], num_threads + 1).astype(int).tolist()
+    with ThreadPoolExecutor(num_threads) as pool:
+        # mode="clip" writes into out directly (mode="raise" goes through a buffer)
+        list(
+            pool.map(
+                lambda a, b: np.take(block[a:b], idx, axis=1, out=out[a:b], mode="clip"),
+                bounds[:-1],
+                bounds[1:],
+            )
+        )
+    return out
+
+
 def _columns_from_block(
     block: npt.NDArray,
     coords_idx: list[int] | npt.NDArray,
     geoinfo_idx: list[int] | npt.NDArray,
     channels_idx: list[int] | npt.NDArray,
     take: bool = False,
+    take_threads: int = 0,
 ) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray]:
     """Split a dense (rows, cols) obs block into coords / geoinfos / data.
 
@@ -41,9 +61,12 @@ def _columns_from_block(
     one chunk, so those three calls decompress the same rows three times.
     With take (obs_columns_take), np.take gives the same arrays in row-major order, as oindex
     does; block[:, idx] gives them in column-major order and is about 3x slower.
+    With take_threads > 1 (obs_columns_take_threads), np.take runs on that many threads.
     """
 
     def select(idx):
+        if take and take_threads > 1:
+            return _take_columns_threads(block, idx, take_threads)
         return np.take(block, idx, axis=1) if take else block[:, idx]
 
     coords = select(coords_idx)
@@ -327,7 +350,12 @@ class DataReaderObs(DataReaderBase):
             block = np.asarray(self.data[start_row:end_row])
         with io_timer(sname, "obs _get : split columns"):
             coords, geoinfos, data = _columns_from_block(
-                block, self.coords_idx, self.geoinfo_idx, channels_idx, self.obs_columns_take
+                block,
+                self.coords_idx,
+                self.geoinfo_idx,
+                channels_idx,
+                self.obs_columns_take,
+                self.obs_columns_take_threads,
             )
         if datetimes is None:
             with io_timer(sname, "obs _get : read dates"):

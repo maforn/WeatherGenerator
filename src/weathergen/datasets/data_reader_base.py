@@ -317,6 +317,7 @@ class DataReaderBase(metaclass=ABCMeta):
     obs_columns_take = False
     normalize_geoinfos_in_place = False
     reader_torch_ops = False
+    obs_columns_take_threads = 0
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
