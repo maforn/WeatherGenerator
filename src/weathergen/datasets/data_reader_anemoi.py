@@ -13,6 +13,7 @@ from typing import override
 
 import anemoi.datasets as anemoi_datasets
 import numpy as np
+import torch
 from anemoi.datasets.data import MissingDateError
 from anemoi.datasets.data.dataset import Dataset
 from anemoi.utils.dates import frequency_to_timedelta
@@ -32,17 +33,24 @@ from weathergen.utils.io_timing import io_timer
 _logger = logging.getLogger(__name__)
 
 
-def _take_var_axis(arr: NDArray[np.float32], var_idx: list[int] | NDArray) -> NDArray[np.float32]:
+def _take_var_axis(
+    arr: NDArray[np.float32], var_idx: list[int] | NDArray, torch_ops: bool = False
+) -> NDArray[np.float32]:
     """Select variables from a (time, var, grid) cube.
 
     Matches ``arr.transpose(0, 2, 1).reshape(time * grid, n_var)[:, var_idx]`` without
     materialising the unused variables. The n320 ERA5 chunk stores all 113 variables
     together, so the zarr read cannot be smaller; this only cuts the CPU transpose.
+    With torch_ops (reader_torch_ops) the same copies run as torch ops, on the torch threads.
     """
     n_time, _, n_grid = arr.shape
     n_sel = len(var_idx)
     if n_sel == 0:
         return np.empty((n_time * n_grid, 0), dtype=arr.dtype)
+    if torch_ops:
+        idx = torch.from_numpy(np.asarray(var_idx, dtype=np.int64))
+        selected = torch.from_numpy(arr).index_select(1, idx)
+        return selected.transpose(1, 2).contiguous().reshape(n_time * n_grid, n_sel).numpy()
     selected = arr[:, np.asanyarray(var_idx, dtype=np.intp), :]
     return np.ascontiguousarray(selected.transpose(0, 2, 1)).reshape(n_time * n_grid, n_sel)
 
@@ -249,8 +257,8 @@ class DataReaderAnemoi(DataReaderTimestep):
             )
 
         with io_timer(sname, "anemoi _get : select channels + coords"):
-            geoinfos = _take_var_axis(cube, self.geoinfo_idx)
-            data = _take_var_axis(cube, channels_idx)
+            geoinfos = _take_var_axis(cube, self.geoinfo_idx, self.reader_torch_ops)
+            data = _take_var_axis(cube, channels_idx, self.reader_torch_ops)
             coords = np.tile(self._latlon, (len(t_idxs), 1))
 
             # date time matching #data points of data

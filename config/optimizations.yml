@@ -59,6 +59,10 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: the ERA5 variable selection and the in-place normalization of the readers run as
+# torch ops, on the torch threads of the worker (loader_worker_num_threads); same values
+reader_torch_ops: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
