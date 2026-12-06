@@ -315,6 +315,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 with io_timer(stream_name, f"reader construction ({ds_type})"):
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
+                ds.normalize_geoinfos_in_place = cf.get("normalize_geoinfos_in_place", False)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 

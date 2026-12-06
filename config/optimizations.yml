@@ -59,6 +59,10 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: normalize the geoinfos of all channels at once, in place, when they and their
+# statistics have the same dtype (same values as the loop over channels)
+normalize_geoinfos_in_place: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
