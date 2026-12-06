@@ -96,3 +96,7 @@ hpy_sort_key: True
 # data loader: compute the healpix cell ids of the points (hpy_cell_splits) on this many threads
 # in each worker, on chunks of the points; same cell ids
 hpy_ang2pix_threads: 4
+
+# data loader: with hpy_sort_key, sort the points on this many threads in each worker, each on
+# whole cells after a radix sort by cell; same order
+hpy_sort_threads: 4

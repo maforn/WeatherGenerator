@@ -149,6 +149,23 @@ def _lexsort_cell_theta(thetas: np.typing.NDArray, cells: np.typing.NDArray) -> 
     return np.argsort((cells.astype(np.uint64) << np.uint64(32)) | bits, kind="stable")
 
 
+def _lexsort_cell_theta_threads(thetas, cells, num_threads):
+    """``_lexsort_cell_theta`` on ``num_threads`` ranges of whole cells at once, for cells below
+    2**16 (hl <= 6). A stable radix sort by cell comes first, so each range keeps the points of
+    its cells in their order and the order is the same; the sorts release the GIL."""
+    keys = cells.astype(np.uint16)
+    by_cell = np.argsort(keys, kind="stable")
+    thetas, cells, keys = thetas[by_cell], cells[by_cell], keys[by_cell]
+    # cut at the first point of the cells that hold the 1/n, 2/n, ... quantiles of the points
+    cuts = np.searchsorted(keys, keys[np.arange(1, num_threads) * len(keys) // num_threads])
+    bounds = [0, *cuts.tolist(), len(keys)]
+    with ThreadPoolExecutor(num_threads) as pool:
+        parts = pool.map(
+            lambda a, b: _lexsort_cell_theta(thetas[a:b], cells[a:b]) + a, bounds[:-1], bounds[1:]
+        )
+        return by_cell[np.concatenate(list(parts))]
+
+
 def _ang2pix_threads(nside, thetas, phis, num_threads):
     """``ang2pix(nside, thetas, phis, nest=True)`` on ``num_threads`` chunks at once. The ufunc
     works per point and releases the GIL, so the cell ids are the same."""
@@ -161,7 +178,11 @@ def _ang2pix_threads(nside, thetas, phis, num_threads):
 
 
 def hpy_cell_splits(
-    coords: torch.tensor, hl: int, sort_key: bool = False, ang2pix_threads: int = 0
+    coords: torch.tensor,
+    hl: int,
+    sort_key: bool = False,
+    ang2pix_threads: int = 0,
+    sort_threads: int = 0,
 ):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
@@ -170,7 +191,8 @@ def hpy_cell_splits(
     stable sort by theta per cell, because ``lexsort`` is stable and uses the
     last key as the primary one. ``sort_key`` gives the same order with one sort of one key
     (_lexsort_cell_theta), about twice as fast. With ``ang2pix_threads`` > 1 the cell ids are
-    computed on that many threads (_ang2pix_threads).
+    computed on that many threads (_ang2pix_threads). With ``sort_key`` and ``sort_threads`` > 1
+    the key sort runs on that many threads (_lexsort_cell_theta_threads).
 
     Returns
       idxs_ord : indices into thetas,phis,posr3, grouped by ascending healpix cell and
@@ -186,7 +208,10 @@ def hpy_cell_splits(
 
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
     if sort_key and thetas_np.dtype == np.float32:
-        idxs_ord = _lexsort_cell_theta(thetas_np, hpy_idxs)
+        if sort_threads > 1 and len(thetas_np) > 0 and 12 * 4**hl <= 2**16:
+            idxs_ord = _lexsort_cell_theta_threads(thetas_np, hpy_idxs, sort_threads)
+        else:
+            idxs_ord = _lexsort_cell_theta(thetas_np, hpy_idxs)
     else:
         idxs_ord = np.lexsort((thetas_np, hpy_idxs))
     counts = np.bincount(hpy_idxs, minlength=12 * 4**hl)
@@ -202,6 +227,7 @@ def hpy_splits(
     offset_step: int = 0,
     sort_key: bool = False,
     ang2pix_threads: int = 0,
+    sort_threads: int = 0,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -221,7 +247,7 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, sort_key, ang2pix_threads)
+    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, sort_key, ang2pix_threads, sort_threads)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -276,12 +302,20 @@ def tokenize_space(
     offset_step=0,
     sort_key=False,
     ang2pix_threads=0,
+    sort_threads=0,
 ):
     """Process one window into tokens"""
 
     # idx_ord_lens is length is number of tokens per healpix cell
     idxs_ord, idxs_ord_lens = hpy_splits(
-        rdata.coords, hl, token_size, pad_tokens, offset_step, sort_key, ang2pix_threads
+        rdata.coords,
+        hl,
+        token_size,
+        pad_tokens,
+        offset_step,
+        sort_key,
+        ang2pix_threads,
+        sort_threads,
     )
 
     return idxs_ord, idxs_ord_lens
@@ -294,6 +328,7 @@ def tokenize_spacetime(
     pad_tokens=True,
     sort_key=False,
     ang2pix_threads=0,
+    sort_threads=0,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately
@@ -314,7 +349,14 @@ def tokenize_spacetime(
             rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
         )
         idxs_cur, idxs_cur_lens = tokenize_space(
-            rdata_cur, token_size, hl, pad_tokens, offset_step, sort_key, ang2pix_threads
+            rdata_cur,
+            token_size,
+            hl,
+            pad_tokens,
+            offset_step,
+            sort_key,
+            ang2pix_threads,
+            sort_threads,
         )
 
         # collect data for all time steps
