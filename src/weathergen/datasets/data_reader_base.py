@@ -313,6 +313,7 @@ class DataReaderBase(metaclass=ABCMeta):
     # set by the sampler from cf; off for readers built elsewhere
     skip_all_valid_filter_copy = False
     obs_read_window_rows = False
+    obs_columns_take = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()

@@ -64,6 +64,10 @@ skip_all_valid_filter_copy: True
 # skip_all_valid_filter_copy the time mask then copies nothing
 obs_read_window_rows: True
 
+# data loader: obs streams split the columns of the read block with np.take, which gives the same
+# arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
+obs_columns_take: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 

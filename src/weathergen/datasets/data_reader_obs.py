@@ -33,18 +33,25 @@ def _columns_from_block(
     coords_idx: list[int] | npt.NDArray,
     geoinfo_idx: list[int] | npt.NDArray,
     channels_idx: list[int] | npt.NDArray,
+    take: bool = False,
 ) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray]:
     """Split a dense (rows, cols) obs block into coords / geoinfos / data.
 
     Matches three ``oindex[rows, cols]`` calls. Obs zarrs store every column in
     one chunk, so those three calls decompress the same rows three times.
+    With take (obs_columns_take), np.take gives the same arrays in row-major order, as oindex
+    does; block[:, idx] gives them in column-major order and is about 3x slower.
     """
-    coords = block[:, coords_idx]
+
+    def select(idx):
+        return np.take(block, idx, axis=1) if take else block[:, idx]
+
+    coords = select(coords_idx)
     if len(geoinfo_idx) > 0:
-        geoinfos = block[:, geoinfo_idx]
+        geoinfos = select(geoinfo_idx)
     else:
         geoinfos = np.zeros((block.shape[0], 0), dtype=np.float32)
-    data = block[:, channels_idx]
+    data = select(channels_idx)
     return coords, geoinfos, data
 
 
@@ -320,7 +327,7 @@ class DataReaderObs(DataReaderBase):
             block = np.asarray(self.data[start_row:end_row])
         with io_timer(sname, "obs _get : split columns"):
             coords, geoinfos, data = _columns_from_block(
-                block, self.coords_idx, self.geoinfo_idx, channels_idx
+                block, self.coords_idx, self.geoinfo_idx, channels_idx, self.obs_columns_take
             )
         if datetimes is None:
             with io_timer(sname, "obs _get : read dates"):
