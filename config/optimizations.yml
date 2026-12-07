@@ -43,6 +43,13 @@ embed_checkpoint_per_chunk: True
 # copy the embedded tokens into cell order with index_copy_ (1D index) instead of scatter_
 embed_index_copy: True
 
+# stream-embedding readout: each channel's final norm runs inside the checkpoint of its
+# unembedding, so the backward recomputes it per channel instead of keeping its float32 input
+# and output for all channels
+# requires: embed_orientation "channels" and embed_unembed_mode "block", the only readout with
+# a checkpoint per channel (with any embed_num_chunks); no effect otherwise
+embed_readout_norm_in_checkpoint: True
+
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2

@@ -39,6 +39,7 @@ class StreamEmbedTransformer(torch.nn.Module):
         stream_name="stream_embed",
         num_chunks=1,
         checkpoint_chunks=False,
+        readout_norm_in_checkpoint=False,
     ):
         """Constructor
 
@@ -51,6 +52,8 @@ class StreamEmbedTransformer(torch.nn.Module):
                 the other, to bound the per-layer recompute + backward burst (see forward)
         checkpoint_chunks : one checkpoint per chunk, patch embedding included, so the backward
                 rebuilds one chunk at a time
+        readout_norm_in_checkpoint : with unembed_mode 'block', each channel's final norm runs
+                inside the checkpoint of its unembedding, so the backward recomputes it
         """
 
         super(StreamEmbedTransformer, self).__init__()
@@ -71,6 +74,7 @@ class StreamEmbedTransformer(torch.nn.Module):
         self.dropout_final_rate = dropout_final_rate
         self.num_chunks = num_chunks
         self.checkpoint_chunks = checkpoint_chunks
+        self.readout_norm_in_checkpoint = readout_norm_in_checkpoint
 
         norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
 
@@ -180,7 +184,9 @@ class StreamEmbedTransformer(torch.nn.Module):
             out = self.unembed(self.ln_final(x.flatten(-2, -1)))
         elif self.unembed_mode == "block":
             out = [
-                checkpoint(ue, ln(x[:, i]), use_reentrant=False)
+                checkpoint(self._norm_unembed, ln, ue, x[:, i], use_reentrant=False)
+                if self.readout_norm_in_checkpoint
+                else checkpoint(ue, ln(x[:, i]), use_reentrant=False)
                 for i, (ue, ln) in enumerate(zip(self.unembed, self.ln_final, strict=True))
             ]
             out = torch.stack(out, dim=1).flatten(-2, -1)
@@ -193,6 +199,9 @@ class StreamEmbedTransformer(torch.nn.Module):
         out = self.dropout_final(out.reshape(-1, self.num_tokens, self.dim_out))
 
         return out
+
+    def _norm_unembed(self, ln, ue, x):
+        return ue(ln(x))
 
     def _embed_layers(self, x_in):
         x = positional_encoding_harmonic(self.embed(x_in.transpose(-2, -1)))
