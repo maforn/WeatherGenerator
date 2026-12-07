@@ -63,6 +63,7 @@ class StreamData:
         output_steps: int,
         healpix_cells: int,
         source_dtype: torch.dtype | None = None,
+        target_coords_dtype: torch.dtype | None = None,
     ) -> None:
         """
         StreamData object
@@ -81,6 +82,9 @@ class StreamData:
         source_dtype : torch.dtype | None
             If given, the source tokens are converted to it when they are added, i.e. in the
             data loader worker. None keeps them as produced by the tokenizer.
+        target_coords_dtype : torch.dtype | None
+            If given, the target coordinates are converted to it when they are added. None keeps
+            them as produced by the tokenizer.
 
         Returns
         -------
@@ -89,6 +93,7 @@ class StreamData:
 
         self.mask_value = SOURCE_MASK_VALUE
         self.source_dtype = source_dtype
+        self.target_coords_dtype = target_coords_dtype
 
         self.input_steps = input_steps
         self.output_steps = output_steps
@@ -380,6 +385,8 @@ class StreamData:
         None
         """
 
+        if self.target_coords_dtype is not None:
+            target_coords = target_coords.to(self.target_coords_dtype)
         self.target_coords[fstep] = target_coords
         self.target_coords_lens[fstep] = target_coords_per_cell
 
