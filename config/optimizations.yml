@@ -93,3 +93,9 @@ release_yielded_batch: True
 # the call's input is kept until the backward instead of every decoder block's input, for one
 # more forward of the decoder
 decoder_checkpoint_outer: True
+
+# run the local assimilation over this many chunks of cells (per input step and sample) instead
+# of 2 (HEALPix level <= 5) or 8: the flash-attn varlen backward pads every cell to 128 rows, so
+# its buffer scales with the cells per call (6.30 GiB with 2 chunks in a snapshot of set 004
+# with decoder_checkpoint_outer); 8 not measured yet
+ae_local_num_chunks: 8
