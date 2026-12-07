@@ -695,11 +695,14 @@ class DataReaderBase(metaclass=ABCMeta):
         """
 
         assert geoinfos.shape[-1] == len(self.geoinfo_idx), "incorrect number of geoinfo channels"
-        mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
-        if self.normalize_geoinfos_in_place and geoinfos.dtype == mean.dtype == stdev.dtype:
+        if (
+            self.normalize_geoinfos_in_place
+            and len(self.geoinfo_idx) > 0
+            and geoinfos.dtype == self.mean_geoinfo.dtype == self.stdev_geoinfo.dtype
+        ):
             # all channels at once with the same float operations as the loop below
-            geoinfos -= mean
-            geoinfos /= np.where(np.isclose(stdev, 0), 1.0, stdev)
+            geoinfos -= self.mean_geoinfo
+            geoinfos /= np.where(np.isclose(self.stdev_geoinfo, 0), 1.0, self.stdev_geoinfo)
             return geoinfos
         for i, _ in enumerate(self.geoinfo_idx):
             # for constant fields, just center the data (resulting in 0s after subtracting mean)
