@@ -74,6 +74,10 @@ skip_train_inverse_indices: True
 # masked there, instead of a gather per field, a split into tokens and a stack (same tokens)
 source_direct_build: True
 
+# data loader: the target local coordinates of all points of each anemoi target grid are computed
+# once, before the workers start, and each target window takes the rows of its points (same values)
+target_coords_table: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
