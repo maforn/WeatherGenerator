@@ -1,16 +1,25 @@
+# (C) Copyright 2025 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
 """`target_subsample_in_reader`: an anemoi target with max_num_targets keeps only the subsampled
 rows while reading. collect_datasources must return the same arrays (values with NaN, dtypes,
 shapes, row-major order) and leave the random generator in the same state as without the option:
 sorted and shuffled subsets, fewer rows than the subset, no subset, NaN geoinfos, no target
 channels, a missing date, and an anemoi subclass with its own _get (keeps the default path).
+The reader keeps the rows itself only when the subset drops some.
 """
-
-import types
 
 import numpy as np
 import pytest
 from anemoi.datasets.data import MissingDateError
 
+from weathergen.datasets import data_reader_anemoi
 from weathergen.datasets.data_reader_anemoi import DataReaderAnemoi, _take_rows, _take_var_axis
 from weathergen.datasets.data_reader_base import DTRange, ReaderData, shuffle_idxs
 from weathergen.datasets.multi_stream_data_sampler import collect_datasources
@@ -83,6 +92,7 @@ STREAMS = {
     "subset_shuffled": {"name": "ERA5", "max_num_targets": 4_000, "shuffle_target": True},
     "shuffle_only": {"name": "ERA5", "shuffle_target": True},
     "more_than_rows": {"name": "ERA5", "max_num_targets": 10**9},
+    "all_rows_of_one_step": {"name": "ERA5", "max_num_targets": N_GRID},
     "no_subset": {"name": "ERA5"},
 }
 
@@ -108,41 +118,99 @@ def test_missing_date_draws_nothing():
     assert len(on[0].coords) == 0 and off[1] == on[1]
 
 
+@pytest.mark.parametrize("flag", [False, True])
+def test_reader_without_dataset_draws_nothing(flag):
+    reader = _reader(_cube(), STREAMS["subset"], flag=flag)
+    reader.ds, reader.len = None, 0
+    del reader._latlon  # init_empty leaves it unset
+    rng = np.random.default_rng(42)
+    rdata = collect_datasources([reader], 0, "target", rng)
+    assert len(rdata.coords) == 0
+    assert rng.bit_generator.state == np.random.default_rng(42).bit_generator.state
+
+
 class _OwnGet(DataReaderAnemoi):
     def _get(self, idx, channels_idx):
         return DataReaderAnemoi._get(self, idx, channels_idx)
 
 
-def test_subclass_with_own_get_keeps_the_default():
+class _OwnGetTarget(DataReaderAnemoi):
+    def get_target(self, idx):
+        rdata = DataReaderAnemoi.get_target(self, idx)
+        rdata.data = np.clip(rdata.data, -1.0, 1.0)
+        return rdata
+
+
+@pytest.mark.parametrize("cls", [_OwnGet, _OwnGetTarget])
+def test_subclass_with_own_get_keeps_the_default(cls):
     cube = _cube()
-    off = _collect(cube, STREAMS["subset"], False, cls=_OwnGet)
-    on = _collect(cube, STREAMS["subset"], True, cls=_OwnGet)
+    off = _collect(cube, STREAMS["subset"], False, cls=cls)
+    on = _collect(cube, STREAMS["subset"], True, cls=cls)
     for name in ("coords", "geoinfos", "data", "datetimes"):
         _same(getattr(off[0], name), getattr(on[0], name))
     assert off[1] == on[1]
 
 
+@pytest.mark.parametrize("flag", [False, True])
+def test_grid_that_does_not_match_the_data_fails(flag):
+    reader = _reader(_cube(), STREAMS["subset"], flag=flag)
+    reader._latlon = reader._latlon[:-1]
+    with pytest.raises(AssertionError, match="same length"):
+        collect_datasources([reader], 0, "target", np.random.default_rng(42))
+
+
+@pytest.mark.parametrize(
+    "stream, reader_keeps_rows",
+    [("subset", True), ("subset_shuffled", True), ("shuffle_only", False)]
+    + [("more_than_rows", False), ("all_rows_of_one_step", False), ("no_subset", False)],
+)
+def test_reader_keeps_rows_only_when_some_are_dropped(stream, reader_keeps_rows, monkeypatch):
+    calls = []
+    take_rows = data_reader_anemoi._take_rows
+    monkeypatch.setattr(
+        data_reader_anemoi, "_take_rows", lambda *args: calls.append(1) or take_rows(*args)
+    )
+    _collect(_cube(1), STREAMS[stream], True)
+    assert bool(calls) == reader_keeps_rows
+
+
+def _rows_kept_before(rng, shuffle, num_subset, num_datapoints):
+    """the draw of ReaderData.shuffle as it was before it called shuffle_idxs"""
+    if num_subset < 0 and shuffle is False:
+        return np.arange(num_datapoints)
+    if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
+        return np.arange(num_datapoints)
+    if num_subset == -1 and shuffle is True:
+        num_subset = num_datapoints
+    num_subset = min(num_subset, num_datapoints)
+    idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
+    return idxs_subset if shuffle else np.sort(idxs_subset)
+
+
 @pytest.mark.parametrize("shuffle", [False, True])
 @pytest.mark.parametrize("num_subset", [-1, 0, 1, 3, 10, 20, 50])
-def test_shuffle_idxs_matches_shuffle(shuffle, num_subset):
+@pytest.mark.parametrize("num_datapoints", [0, 20])
+def test_shuffle_keeps_its_draw(shuffle, num_subset, num_datapoints):
     rd = ReaderData(
-        coords=np.arange(40, dtype=np.float32).reshape(20, 2),
-        geoinfos=np.zeros((20, 0), dtype=np.float32),
-        data=np.arange(20, dtype=np.float32)[:, None],
-        datetimes=np.full(20, T0),
+        coords=np.arange(2 * num_datapoints, dtype=np.float32).reshape(num_datapoints, 2),
+        geoinfos=np.zeros((num_datapoints, 0), dtype=np.float32),
+        data=np.arange(num_datapoints, dtype=np.float32)[:, None],
+        datetimes=np.full(num_datapoints, T0),
     )
-    rng_a, rng_b = np.random.default_rng(7), np.random.default_rng(7)
-    kept = rd.shuffle(rng_a, shuffle, num_subset).data[:, 0].astype(np.int64)
-    rows = shuffle_idxs(rng_b, shuffle, num_subset, 20)
-    assert np.array_equal(kept, np.arange(20) if rows is None else rows)
-    assert rng_a.bit_generator.state == rng_b.bit_generator.state
+    rngs = [np.random.default_rng(7) for _ in range(3)]
+    kept = rd.shuffle(rngs[0], shuffle, num_subset).data[:, 0].astype(np.int64)
+    rows = shuffle_idxs(rngs[1], shuffle, num_subset, num_datapoints)
+    expected = _rows_kept_before(rngs[2], shuffle, num_subset, num_datapoints)
+    assert np.array_equal(kept, expected)
+    assert np.array_equal(np.arange(num_datapoints) if rows is None else rows, expected)
+    assert rngs[0].bit_generator.state == rngs[1].bit_generator.state == rngs[2].bit_generator.state
 
 
 @pytest.mark.parametrize("sort", [True, False])
 def test_take_rows(sort):
     cube = _cube()
-    rng = types.SimpleNamespace(gen=np.random.default_rng(3))
-    rows = rng.gen.choice(cube.shape[0] * N_GRID, 3_000, replace=False)
+    rng = np.random.default_rng(3)
+    rows = rng.choice(cube.shape[0] * N_GRID, 3_000, replace=False)
     rows = np.sort(rows) if sort else rows
     var_idxs = [[3, 0, 11], [1, 2, 4], [], [12]]
     for got, v in zip(_take_rows(cube, rows, var_idxs), var_idxs, strict=True):

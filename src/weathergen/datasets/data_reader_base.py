@@ -233,24 +233,10 @@ class ReaderData:
         self
         """
 
+        idxs_subset = shuffle_idxs(rng, shuffle, num_subset, self.coords.shape[0])
         # nothing to be done
-        if num_subset < 0 and shuffle is False:
+        if idxs_subset is None:
             return self
-
-        num_datapoints = self.coords.shape[0]
-        if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
-            return self
-
-        # only shuffling
-        if num_subset == -1 and shuffle is True:
-            num_subset = num_datapoints
-
-        # ensure num_subset <= num_datapoints
-        num_subset = min(num_subset, num_datapoints)
-
-        idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
-        if shuffle is False:
-            idxs_subset = np.sort(idxs_subset)
 
         self.coords = self.coords[idxs_subset]
         self.geoinfos = self.geoinfos[idxs_subset]
@@ -262,15 +248,21 @@ class ReaderData:
 
 
 def shuffle_idxs(rng, shuffle: bool, num_subset: int, num_datapoints: int) -> NDArray | None:
-    """The rows that ReaderData.shuffle(rng, shuffle, num_subset) keeps of num_datapoints rows,
-    with the same draw; None when it keeps every row in its order (and draws nothing)."""
+    """The rows that ReaderData.shuffle(rng, shuffle, num_subset) keeps of num_datapoints rows;
+    None when it keeps every row in its order (and draws nothing)."""
+    # nothing to be done
     if num_subset < 0 and shuffle is False:
         return None
     if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
         return None
+
+    # only shuffling
     if num_subset == -1 and shuffle is True:
         num_subset = num_datapoints
+
+    # ensure num_subset <= num_datapoints
     num_subset = min(num_subset, num_datapoints)
+
     idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
     if shuffle is False:
         idxs_subset = np.sort(idxs_subset)
@@ -446,7 +438,9 @@ class DataReaderBase(metaclass=ABCMeta):
     def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
         """get_target(idx).shuffle(rng, shuffle, num_subset); readers that can keep only those
         rows while reading override it (the same rows and the same draw)"""
-        return self.get_target(idx).shuffle(rng, shuffle, num_subset)
+        rdata = self.get_target(idx)
+        with io_timer(self.stream_info["name"], "target shuffle + remove nan coords"):
+            return rdata.shuffle(rng, shuffle, num_subset)
 
     def get_target_points(self, idx: TIndex) -> ReaderData:
         """
