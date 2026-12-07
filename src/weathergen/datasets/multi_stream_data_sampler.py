@@ -64,6 +64,23 @@ def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
     return get_dtype(cf.mixed_precision_dtype)
 
 
+def get_target_coords_dtype(cf: Config, stream_info: dict) -> torch.dtype | None:
+    """
+    Dtype the data loader workers convert the target coordinates of a stream to, None to keep them.
+
+    With ``target_coords_in_mixed_precision`` the coordinates of streams with a linear coordinate
+    embedding are converted to the mixed-precision dtype: that embedding and the AdaLayerNorms of
+    the decoder, their only users, start with a Linear layer, which casts them to it first anyway.
+    The mlp embedding starts with a LayerNorm, and without ``with_mixed_precision`` the model runs
+    in fp32, so there the coordinates are kept as they are.
+    """
+    if not (cf.with_mixed_precision and cf.get("target_coords_in_mixed_precision", False)):
+        return None
+    if stream_info.get("embed_target_coords", {}).get("net") != "linear":
+        return None
+    return get_dtype(cf.mixed_precision_dtype)
+
+
 def collect_datasources(
     stream_datasets: list, idx: int, type: str, rng, with_values: bool = True
 ) -> IOReaderData:
@@ -125,6 +142,9 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mini_epoch = 0
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
+        self.target_coords_dtypes = {
+            name: get_target_coords_dtype(cf, si) for name, si in cf.streams.items()
+        }
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
@@ -620,6 +640,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             num_output_steps,
             self.num_healpix_cells,
             source_dtype=self.source_dtype,
+            target_coords_dtype=self.target_coords_dtypes.get(stream_info["name"]),
         )
 
         sname = stream_info["name"]
