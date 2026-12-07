@@ -20,6 +20,7 @@ from numpy.typing import NDArray
 
 from weathergen.common.config import timedelta_to_str
 from weathergen.datasets.data_reader_base import (
+    DataReaderBase,
     DataReaderTimestep,
     ReaderData,
     TimeWindowHandler,
@@ -233,8 +234,14 @@ class DataReaderAnemoi(DataReaderTimestep):
 
     @override
     def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
-        # subclasses that read differently keep the default
-        if type(self)._get is not DataReaderAnemoi._get:
+        # the default for subclasses that read differently and for subsets that keep every row
+        # (copying all of them here is slower than the default read)
+        if (
+            type(self)._get is not DataReaderAnemoi._get
+            or type(self).get_target is not DataReaderBase.get_target
+            or self.ds is None
+            or not 0 <= num_subset < len(self._get_dataset_idxs(idx)[0]) * len(self._latlon)
+        ):
             return super().get_target_subset(idx, rng, shuffle, num_subset)
         with io_timer(self.stream_info["name"], "reader get_target"):
             return self._get(idx, self.target_idx, subset=(rng, shuffle, num_subset))
@@ -286,11 +293,9 @@ class DataReaderAnemoi(DataReaderTimestep):
             )
 
         with io_timer(sname, "anemoi _get : select channels + coords"):
-            rows = None
             n_grid = len(self._latlon)
-            if subset is not None:
+            if subset is not None and cube.shape[0] == len(t_idxs) and cube.shape[2] == n_grid:
                 rows = shuffle_idxs(*subset, len(t_idxs) * n_grid)
-            if rows is not None and cube.shape[0] == len(t_idxs) and cube.shape[2] == n_grid:
                 geoinfos, data = _take_rows(cube, rows, [self.geoinfo_idx, channels_idx])
                 coords = self._latlon[rows % n_grid]
                 datetimes = self.ds.dates[didx_start:didx_end][rows // n_grid]
@@ -302,9 +307,6 @@ class DataReaderAnemoi(DataReaderTimestep):
                 # date time matching #data points of data
                 # Assuming a fixed frequency for the dataset
                 datetimes = np.repeat(self.ds.dates[didx_start:didx_end], len(data) // len(t_idxs))
-                if rows is not None:
-                    coords, geoinfos, datetimes = coords[rows], geoinfos[rows], datetimes[rows]
-                    data = data[rows] if len(data) > 0 else data
 
         rd = ReaderData(
             coords=coords,
