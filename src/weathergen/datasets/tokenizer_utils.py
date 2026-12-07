@@ -490,6 +490,7 @@ def tokenize_apply_mask_source_direct(
     mask_value: float,
     counts_bincount=False,
     nan_to_num=False,
+    num_threads=0,
 ):
     """
     tokenize_apply_mask_source with the tokens written into one tensor
@@ -507,7 +508,8 @@ def tokenize_apply_mask_source_direct(
     tokenize_apply_mask_source (padding included), since elementwise sin/cos/atan2 may round
     differently at other positions of a tensor (vectorized body vs scalar tail). Other cases
     (no kept tokens, tokens of different lengths, a channel mask) return what
-    tokenize_apply_mask_source returns.
+    tokenize_apply_mask_source returns. With num_threads > 1 and one torch thread, the rows and
+    tokens are built on that many threads (_source_tokens_threads, `source_build_threads`).
     """
 
     def original():
@@ -556,6 +558,20 @@ def tokenize_apply_mask_source_direct(
 
     times_enc = enc_time(rdata.datetimes, time_win)
     coords_padded = torch.cat([torch.zeros_like(rdata.coords[0]).unsqueeze(0), rdata.coords])
+    if num_threads > 1 and torch.get_num_threads() == 1:
+        tokens = _source_tokens_threads(
+            idxs_data,
+            masked_points_per_cell,
+            times_enc,
+            coords_padded,
+            stream_id,
+            rdata,
+            hpy_verts_rots,
+            mask_value,
+            nan_to_num,
+            num_threads,
+        )
+        return tokens.view(-1, token_size, tokens.shape[1]), tokens_per_cell
     coords_local = get_source_coords_local(
         coords_padded[idxs_data], hpy_verts_rots, masked_points_per_cell
     )
@@ -592,6 +608,77 @@ def tokenize_apply_mask_source_direct(
     tokens[:, coords_cols] = coords_local
 
     return tokens.view(-1, token_size, tokens.shape[1]), tokens_per_cell
+
+
+# rows per range of _source_tokens_threads, a multiple of the vector width of any kernel
+SOURCE_RANGE_ROWS = 32768
+
+
+def _row_ranges(num_rows):
+    """Starts and ends of ranges of SOURCE_RANGE_ROWS rows, the last one with the rest (one range
+    for fewer rows). An elementwise op on a range puts each value at the same place relative to
+    the vector width (vectorized body or scalar tail) as one op on all rows: the same bits."""
+    starts = [k * SOURCE_RANGE_ROWS for k in range(max(1, num_rows // SOURCE_RANGE_ROWS))]
+    return starts, starts[1:] + [num_rows]
+
+
+def _source_tokens_threads(
+    idxs_data,
+    masked_points_per_cell,
+    times_enc,
+    coords_padded,
+    stream_id,
+    rdata,
+    hpy_verts_rots,
+    mask_value,
+    nan_to_num,
+    num_threads,
+):
+    """The token rows of tokenize_apply_mask_source_direct, built on num_threads threads over the
+    ranges of _row_ranges: the block of rows by range of points, then the gather and the local
+    coordinates by range of token rows. The fill, the NaN pass and the gather are copies, and
+    get_source_coords_local on a range gives its rows of the call on all rows. Torch ops release
+    the GIL."""
+    # the dtype torch.cat gives the tokens in tokenize_apply_mask_source (local coordinates are
+    # float32)
+    stream_ids = torch.full([1, 1], stream_id, dtype=torch.float32)
+    dtype = stream_ids.dtype
+    for field in (times_enc, rdata.geoinfos, rdata.data):
+        dtype = torch.promote_types(dtype, field.dtype)
+    num_times, num_geo = times_enc.shape[1], rdata.geoinfos.shape[1]
+    coords_cols = slice(1 + num_times, 3 + num_times)
+    geo_cols = slice(3 + num_times, 3 + num_times + num_geo)
+
+    num_points = len(rdata.datetimes)
+    rows = torch.empty((num_points + 1, geo_cols.stop + rdata.data.shape[1]), dtype=dtype)
+    rows[0, 0] = stream_ids[0, 0]
+    rows[0, 1:] = 0.0
+    tokens = torch.empty((len(idxs_data), rows.shape[1]), dtype=dtype)
+
+    def fill_rows(a, b):
+        part = rows[1 + a : 1 + b]
+        part[:, 0] = stream_ids[0, 0]
+        part[:, 1 : 1 + num_times] = times_enc[a:b]
+        part[:, coords_cols] = 0.0
+        part[:, geo_cols] = rdata.geoinfos[a:b]
+        part[:, geo_cols.stop :] = rdata.data[a:b]
+        if nan_to_num:
+            torch.nan_to_num_(part, nan=mask_value, posinf=float("inf"), neginf=float("-inf"))
+        else:
+            part[torch.isnan(part)] = mask_value
+
+    def gather_tokens(a, b):
+        torch.index_select(rows, 0, idxs_data[a:b], out=tokens[a:b])
+        coords_local = get_source_coords_local(
+            coords_padded[idxs_data[a:b]], hpy_verts_rots, masked_points_per_cell, (a, b)
+        ).to(dtype)
+        coords_local[torch.isnan(coords_local)] = mask_value
+        tokens[a:b, coords_cols] = coords_local
+
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(fill_rows, *_row_ranges(num_points)))
+        list(pool.map(gather_tokens, *_row_ranges(len(idxs_data))))
+    return tokens
 
 
 def tokenize_apply_mask_target(
@@ -701,15 +788,25 @@ def get_source_coords_local(
     coords: Tensor,
     hpy_verts_rots: Tensor,
     masked_points_per_cell,
+    rows=None,
 ) -> list[Tensor]:
-    """Compute simple local coordinates for a set of 3D positions on the unit sphere."""
+    """Compute simple local coordinates for a set of 3D positions on the unit sphere.
+
+    With rows, a range (start, end) of _row_ranges, coords are those rows of all rows and the
+    result is those rows of the result for all rows."""
 
     # remove padding from coords
     posr3 = s2tor3(*theta_phi_to_standard_coords(coords))
-    posr3[0, 0] = 0.0
-    posr3[0, 1] = 0.0
-    posr3[0, 2] = 0.0
+    if rows is None or rows[0] == 0:
+        posr3[0, 0] = 0.0
+        posr3[0, 1] = 0.0
+        posr3[0, 2] = 0.0
 
+    if rows is not None:
+        # the rows of each cell in the range
+        cell_ends = torch.cumsum(masked_points_per_cell, 0)
+        cell_starts = cell_ends - masked_points_per_cell
+        masked_points_per_cell = cell_ends.clamp(*rows) - cell_starts.clamp(*rows)
     rots = torch.repeat_interleave(hpy_verts_rots, masked_points_per_cell, dim=0)
     # BMM only works for b x n x m and b x m x 1
     # adding a dummy dimension to posr3

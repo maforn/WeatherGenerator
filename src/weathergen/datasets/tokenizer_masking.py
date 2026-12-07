@@ -89,6 +89,7 @@ class TokenizerMasking(Tokenizer):
         source_nan_to_num: bool = False,
         hpy_sort_threads: int = 0,
         tokenize_spacetime_coords_only: bool = False,
+        source_build_threads: int = 0,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -114,6 +115,8 @@ class TokenizerMasking(Tokenizer):
         self.tokenize_spacetime_coords_only = tokenize_spacetime_coords_only
         # target local coordinates of the points of fixed grids, by stream (add_target_coords_table)
         self.target_coords_tables = {}
+        # threads for the direct build of the source tokens (see _source_tokens_threads), 0: none
+        self.source_build_threads = source_build_threads
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -257,6 +260,7 @@ class TokenizerMasking(Tokenizer):
                 SOURCE_MASK_VALUE,
                 counts_bincount=self.masked_counts_bincount,
                 nan_to_num=self.source_nan_to_num,
+                num_threads=self.source_build_threads,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(

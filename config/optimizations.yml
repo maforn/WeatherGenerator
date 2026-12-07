@@ -118,6 +118,10 @@ source_nan_to_num: True
 # once, before the workers start, and each target window takes the rows of its points (same values)
 target_coords_table: True
 
+# data loader (with source_direct_build): build those tokens on this many threads in each worker,
+# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker)
+source_build_threads: 4
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
