@@ -59,6 +59,11 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: anemoi targets with max_num_targets (ERA5) keep only the subsampled rows while
+# reading, before the channel selection copies all rows of the window; the same rows, the same
+# random draw
+target_subsample_in_reader: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 

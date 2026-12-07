@@ -130,6 +130,7 @@ class _Stream:
 
     # read by collect_datasources; readers get it from DataReaderBase (off by default)
     skip_all_valid_filter_copy = False
+    target_subsample_in_reader = False
 
     def __init__(self):
         self.stream_info = {"name": "ERA5"}

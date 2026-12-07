@@ -25,6 +25,7 @@ from weathergen.datasets.data_reader_base import (
     TimeWindowHandler,
     TIndex,
     check_reader_data,
+    shuffle_idxs,
 )
 from weathergen.train.utils import Stage
 from weathergen.utils.io_timing import io_timer
@@ -45,6 +46,32 @@ def _take_var_axis(arr: NDArray[np.float32], var_idx: list[int] | NDArray) -> ND
         return np.empty((n_time * n_grid, 0), dtype=arr.dtype)
     selected = arr[:, np.asanyarray(var_idx, dtype=np.intp), :]
     return np.ascontiguousarray(selected.transpose(0, 2, 1)).reshape(n_time * n_grid, n_sel)
+
+
+def _take_rows(
+    arr: NDArray[np.float32], rows: NDArray[np.int64], var_idxs: list
+) -> list[NDArray[np.float32]]:
+    """``[_take_var_axis(arr, v)[rows] for v in var_idxs]`` for a (time, var, grid) cube without
+    copying every row first: the same arrays. ``rows`` index the time-major (time, grid) points."""
+    n_time, _, n_grid = arr.shape
+    order = None
+    if len(rows) > 1 and np.any(rows[1:] < rows[:-1]):
+        order = np.argsort(rows, kind="stable")
+        rows = rows[order]
+    t_rows, g_rows = np.divmod(rows, n_grid)
+    bounds = np.searchsorted(t_rows, np.arange(n_time + 1))
+    outs = [np.empty((len(rows), len(v)), dtype=arr.dtype) for v in var_idxs]
+    for t in range(n_time):
+        start, end = bounds[t], bounds[t + 1]
+        if start < end:
+            block = np.take(arr[t], g_rows[start:end], axis=1)
+            for out, v in zip(outs, var_idxs, strict=True):
+                out[start:end] = block[np.asanyarray(v, dtype=np.intp)].T
+    if order is not None:
+        for i, out in enumerate(outs):
+            outs[i] = np.empty_like(out)
+            outs[i][order] = out
+    return outs
 
 
 def _repeat_latlon(
@@ -205,7 +232,15 @@ class DataReaderAnemoi(DataReaderTimestep):
         return self.len
 
     @override
-    def _get(self, idx: TIndex, channels_idx: list[int]) -> ReaderData:
+    def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
+        # subclasses that read differently keep the default
+        if type(self)._get is not DataReaderAnemoi._get:
+            return super().get_target_subset(idx, rng, shuffle, num_subset)
+        with io_timer(self.stream_info["name"], "reader get_target"):
+            return self._get(idx, self.target_idx, subset=(rng, shuffle, num_subset))
+
+    @override
+    def _get(self, idx: TIndex, channels_idx: list[int], subset=None) -> ReaderData:
         """
         Get data for window (for either source or target, through public interface)
 
@@ -215,6 +250,8 @@ class DataReaderAnemoi(DataReaderTimestep):
             Index of temporal window
         channels_idx : np.array
             Selection of channels
+        subset : (rng, shuffle, num_subset) of ReaderData.shuffle
+            Keep only the rows it keeps, with the same draw, before the copies (get_target_subset)
 
         Returns
         -------
@@ -249,13 +286,25 @@ class DataReaderAnemoi(DataReaderTimestep):
             )
 
         with io_timer(sname, "anemoi _get : select channels + coords"):
-            geoinfos = _take_var_axis(cube, self.geoinfo_idx)
-            data = _take_var_axis(cube, channels_idx)
-            coords = np.tile(self._latlon, (len(t_idxs), 1))
+            rows = None
+            n_grid = len(self._latlon)
+            if subset is not None:
+                rows = shuffle_idxs(*subset, len(t_idxs) * n_grid)
+            if rows is not None and cube.shape[0] == len(t_idxs) and cube.shape[2] == n_grid:
+                geoinfos, data = _take_rows(cube, rows, [self.geoinfo_idx, channels_idx])
+                coords = self._latlon[rows % n_grid]
+                datetimes = self.ds.dates[didx_start:didx_end][rows // n_grid]
+            else:
+                geoinfos = _take_var_axis(cube, self.geoinfo_idx)
+                data = _take_var_axis(cube, channels_idx)
+                coords = np.tile(self._latlon, (len(t_idxs), 1))
 
-            # date time matching #data points of data
-            # Assuming a fixed frequency for the dataset
-            datetimes = np.repeat(self.ds.dates[didx_start:didx_end], len(data) // len(t_idxs))
+                # date time matching #data points of data
+                # Assuming a fixed frequency for the dataset
+                datetimes = np.repeat(self.ds.dates[didx_start:didx_end], len(data) // len(t_idxs))
+                if rows is not None:
+                    coords, geoinfos, datetimes = coords[rows], geoinfos[rows], datetimes[rows]
+                    data = data[rows] if len(data) > 0 else data
 
         rd = ReaderData(
             coords=coords,

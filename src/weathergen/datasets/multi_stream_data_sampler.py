@@ -94,7 +94,12 @@ def collect_datasources(
 
         sname = ds.stream_info["name"]
         # get source (of potentially multi-step length)
-        rdata = get_reader_data(idx)
+        if type == "target" and with_values and ds.target_subsample_in_reader:
+            # the reader keeps only the rows the shuffle below would keep, with the same draw
+            rdata = ds.get_target_subset(idx, rng, shuffle, num_subset)
+            shuffle, num_subset = False, -1
+        else:
+            rdata = get_reader_data(idx)
         with io_timer(sname, f"{type} shuffle + remove nan coords"):
             rdata = rdata.shuffle(rng, shuffle, num_subset).remove_nan_coords_and_geoinfos(
                 ds.skip_all_valid_filter_copy
@@ -315,6 +320,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 with io_timer(stream_name, f"reader construction ({ds_type})"):
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
+                ds.target_subsample_in_reader = cf.get("target_subsample_in_reader", False)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
