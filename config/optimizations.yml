@@ -234,10 +234,11 @@ decoder_checkpoint_outer: True
 # requires: FSDP (with_ddp and with_fsdp, several GPUs)
 fsdp_shard_embeds: True
 
-# run the local assimilation over this many chunks of cells (per input step and sample) instead
+# run the local assimilation over this many chunks of cells per input step and sample instead
 # of 2 (HEALPix level <= 5) or 8: the flash-attn varlen backward pads every cell to 128 rows, so
 # its buffer scales with the cells per call (6.30 GiB with 2 chunks in a snapshot of set 004
-# with decoder_checkpoint_outer); 8 not measured yet
+# with decoder_checkpoint_outer); 8 not measured yet. Only cells with tokens are chunked, and
+# every rank makes the smallest number of chunks over the ranks
 ae_local_num_chunks: 8
 
 # target coordinates of a batch with one sample are used as they are, not copied by a torch.cat

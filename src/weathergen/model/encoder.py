@@ -211,11 +211,18 @@ class EncoderModule(torch.nn.Module):
         # cell ranges of the chunks; make sure we properly catch all elements in last chunk
         chunks = [(i * clen, (i + 1) * clen if i < n - 1 else cell_lens.shape[0]) for i in range(n)]
         if self.cf.get("ae_local_num_chunks"):
-            # chunks of the cells with tokens only, so that every rank calls the engines' FSDP
-            # units equally often (an empty chunk is skipped below)
+            # num_chunks per input step and sample, made of the cells with tokens only (an empty
+            # chunk is skipped below); the same number on every rank, the smallest, so that all
+            # ranks call the engines' FSDP units equally often
+            num_blocks = cell_lens.shape[0] // self.num_healpix_cells
             cells = cell_lens.nonzero()[:, 0].cpu()
-            parts = cells.tensor_split(min(n, len(cells))) if len(cells) else []
+            num = torch.tensor(min(num_chunks * num_blocks, len(cells)), device=cell_lens.device)
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(num, op=torch.distributed.ReduceOp.MIN)
+            parts = cells.tensor_split(int(num)) if int(num) else []
             chunks = [(int(c[0]), int(c[-1]) + 1) for c in parts]
+            # a chunk can span samples and be longer than one sample's cells
+            q_cells_lens = torch.cat([zero_pad, q_cells_lens[1:].repeat(num_blocks)])
         tokens_global_unmasked = []
         posteriors = []
 
