@@ -130,7 +130,7 @@ def _rank(rank, store, out, outer):
         loss.backward()
         optimizer.step()
         optimizer.zero_grad()
-        roots.append(state.iter_forward_root)
+        roots.append(state.iter_forward_root is None)
         losses.append(loss.detach())
     weights = {n: p.full_tensor() for n, p in encoder.named_parameters()}
     torch.save({"roots": roots, "losses": losses, "weights": weights}, f"{out}_{rank}.pt")
@@ -150,7 +150,7 @@ def test_forward_hooks_in_recompute(tmp_path, monkeypatch):
     off, on = _spawn(tmp_path, False), _spawn(tmp_path, True)
 
     for rank in range(2):
-        assert on[rank]["roots"] == [None, None] == off[rank]["roots"]
+        assert on[rank]["roots"] == [True, True] == off[rank]["roots"]  # root cleared
         assert all(map(torch.equal, off[rank]["losses"], on[rank]["losses"]))
         for name, weight in off[rank]["weights"].items():
             assert torch.equal(weight, on[rank]["weights"][name]), name
