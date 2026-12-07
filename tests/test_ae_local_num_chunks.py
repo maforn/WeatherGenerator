@@ -11,9 +11,9 @@
 
 The chunk loop of EncoderModule runs the real local engine and local-to-global adapter (small,
 dropout off) with an SDPA stand-in for flash-attn's varlen attention, one sequence per cell. Two
-samples of 48 cells (HEALPix level 1), some cells empty and one 8-chunk fully empty (skipped):
-8 chunks per sample must give the global tokens and gradients of the default 2 chunks, with the
-local engine called once per non-empty chunk.
+samples of 48 cells (HEALPix level 1), some cells empty and a block of 6 empty cells: 8 chunks per
+sample must give the global tokens and gradients of the default 2 chunks, and the local engine must
+run 8 times per sample whatever cells are empty (the same FSDP calls on every rank).
 """
 
 import pytest
@@ -87,7 +87,7 @@ def _run(cf):
 
     g = torch.Generator().manual_seed(1)
     cell_lens = torch.randint(0, 6, (SAMPLES * CELLS,), generator=g, dtype=torch.int32)
-    cell_lens[12:18] = 0  # the third of 8 chunks of the first sample
+    cell_lens[12:18] = 0  # a whole chunk of 8 equal ones in the first sample
     tokens = torch.randn(int(cell_lens.sum()), 16, generator=g, requires_grad=True)
     tokens_global = torch.randn(SAMPLES * CELLS, 1, 32, generator=g, requires_grad=True)
     q_cells_lens = torch.ones(CELLS + 1, dtype=torch.int32)
@@ -108,7 +108,7 @@ def test_ae_local_num_chunks(monkeypatch, outer):
     off = _run(_config(ae_local_checkpoint_outer=outer))
     on = _run(_config(ae_local_checkpoint_outer=outer, ae_local_num_chunks=8))
 
-    assert (off[-1], on[-1]) == (2 * SAMPLES, 8 * SAMPLES - 1)
+    assert (off[-1], on[-1]) == (2 * SAMPLES, 8 * SAMPLES)
     for a, b in zip(off[:3], on[:3], strict=True):
         torch.testing.assert_close(a, b)
     assert off[3].keys() == on[3].keys()
