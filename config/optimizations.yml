@@ -88,3 +88,8 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# each stream embedding as its own FSDP unit (fp32): its gathered weights are freed after the
+# embedding instead of staying on every GPU until the end of the backward (root FSDP group)
+# requires: FSDP (with_ddp and with_fsdp, several GPUs)
+fsdp_shard_embeds: True

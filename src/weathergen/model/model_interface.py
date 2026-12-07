@@ -66,6 +66,16 @@ def _has_trainable_params(module: torch.nn.Module) -> bool:
     return any(p.requires_grad for p in module.parameters())
 
 
+def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy) -> None:
+    """fsdp_shard_embeds: each stream embedding as its own FSDP unit, in fp32 as in the root
+    group. The root keeps its gathered weights from the forward to the end of the backward; a
+    unit frees them after its forward and gathers them again for its backward. Every rank must
+    run every embedding (empty sources are spoofed, see MultiStreamDataSampler)."""
+    for embed in embed_engine.embeds.values():
+        if _has_trainable_params(embed):
+            fully_shard(embed, offload_policy=offload_policy)
+
+
 def init_model_and_shard(
     cf,
     dataset,
@@ -195,6 +205,9 @@ def init_model_and_shard(
             if isinstance(module, modules_to_shard) and _has_trainable_params(module):
                 fully_shard(module, **full_precision_fsdp_kwargs)
 
+        if cf.get("fsdp_shard_embeds", False):
+            shard_stream_embeds(model.encoder.embed_engine, offload_policy)
+
     if with_ddp and with_fsdp:
         fully_shard(model, offload_policy=offload_policy)
         for tensor in itertools.chain(model.parameters(), model.buffers()):
@@ -206,8 +219,10 @@ def init_model_and_shard(
         # because the input tensors are not converted to DTensors. This seems to primarily
         # occur during validation.
         for embed in model.encoder.embed_engine.embeds.values():
-            torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_channels")
-            torch.distributed.fsdp.register_fsdp_forward_method(embed, "forward_columns")
+            # an embedding sharded on its own (fsdp_shard_embeds) may lack them: StreamEmbedLinear
+            for method in ("forward_channels", "forward_columns"):
+                if hasattr(embed, method):
+                    torch.distributed.fsdp.register_fsdp_forward_method(embed, method)
 
         # FSDP moves offloaded shards to the CPU as soon as they are materialized, so they would
         # be initialized by the CPU generator: initialize (or load) a GPU copy exactly as without
