@@ -15,7 +15,10 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from weathergen.datasets.multi_stream_data_sampler import get_target_coords_dtype
+from weathergen.datasets.multi_stream_data_sampler import (
+    MultiStreamDataSampler,
+    get_target_coords_dtype,
+)
 from weathergen.datasets.stream_data import StreamData
 from weathergen.train.utils import TRAIN
 
@@ -78,17 +81,53 @@ def test_dtype_per_stream(kwargs, net, expected):
     assert get_target_coords_dtype(_cf(**kwargs), stream_info) == expected
 
 
+@pytest.mark.parametrize(
+    ("own", "shared", "expected"),
+    [("mlp", "linear", torch.bfloat16), ("linear", "mlp", None), (None, "linear", torch.bfloat16)],
+)
+def test_dtype_of_a_stream_sharing_the_embedding(own, shared, expected):
+    """a stream with pred_spatial_shared uses the embedding of that stream (model.py)"""
+    streams = {
+        "A": {"name": "A", "embed_target_coords": {"net": shared}},
+        "B": {"name": "B", "pred_spatial_shared": "A", "embed_target_coords": None},
+    }
+    if own is not None:
+        streams["B"]["embed_target_coords"] = {"net": own}
+    cf = _cf(streams=streams)
+    assert get_target_coords_dtype(cf, cf.streams["B"]) == expected
+
+
+def test_null_embedding_config_keeps_the_coordinates():
+    stream_info = OmegaConf.create({"name": "ERA5_in", "embed_target_coords": None})
+    assert get_target_coords_dtype(_cf(), stream_info) is None
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, None])
 def test_stream_data_converts_the_added_coordinates(dtype):
     stream_data = StreamData(0, 1, 2, N_CELLS, target_coords_dtype=dtype)
-    coords = torch.randn(30, DIM_COORD)
+    coords, coords_raw = torch.randn(30, DIM_COORD), torch.randn(30, 2)
     times = np.repeat(np.datetime64("2020-01-01T06:00"), 30)
     stream_data.add_target_coords(
-        TRAIN, 1, times, torch.zeros((30, 2)), coords, torch.zeros(N_CELLS), None, False
+        TRAIN, 1, times, coords_raw.clone(), coords, torch.zeros(N_CELLS), None, False
     )
     expected = coords if dtype is None else coords.to(dtype)
     assert stream_data.target_coords[1].dtype == expected.dtype
     assert torch.equal(stream_data.target_coords[1], expected)
+    # the loss weights and the written predictions use the raw coordinates
+    assert stream_data.target_coords_raw[1].dtype == torch.float32
+    assert torch.equal(stream_data.target_coords_raw[1], coords_raw)
+
+
+def test_sampler_gives_each_stream_its_dtype(monkeypatch):
+    sampler = MultiStreamDataSampler.__new__(MultiStreamDataSampler)
+    sampler.source_dtype, sampler.num_healpix_cells, sampler.output_offset = None, N_CELLS, 0
+    sampler.target_coords_dtypes = {"ERA5": torch.bfloat16, "SYNOP": None}
+    for name in ("_build_stream_data_input", "_build_stream_data_output"):
+        monkeypatch.setattr(MultiStreamDataSampler, name, lambda self, modes, sd, *args: sd)
+    for name, dtype in sampler.target_coords_dtypes.items():
+        stream_info = {"name": name}
+        sd = sampler._build_stream_data("", 0, 1, stream_info, 1, [], [], [], [], None, None)
+        assert sd.target_coords_dtype == dtype
 
 
 def _decoder_inputs(seed=0):

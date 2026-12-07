@@ -79,11 +79,15 @@ def get_target_coords_dtype(cf: Config, stream_info: dict) -> torch.dtype | None
     embedding are converted to the mixed-precision dtype: that embedding and the AdaLayerNorms of
     the decoder, their only users, start with a Linear layer, which casts them to it first anyway.
     The mlp embedding starts with a LayerNorm, and without ``with_mixed_precision`` the model runs
-    in fp32, so there the coordinates are kept as they are.
+    in fp32, so there the coordinates are kept as they are. A stream with ``pred_spatial_shared``
+    uses the embedding of that stream. Under FSDP the fp32 decoder units cast their inputs back to
+    fp32 in each forward, so the GPU copy is halved only outside those forwards.
     """
     if not (cf.with_mixed_precision and cf.get("target_coords_in_mixed_precision", False)):
         return None
-    if stream_info.get("embed_target_coords", {}).get("net") != "linear":
+    shared = stream_info.get("pred_spatial_shared")
+    embedding_info = cf.streams[shared] if shared is not None else stream_info
+    if (embedding_info.get("embed_target_coords") or {}).get("net") != "linear":
         return None
     return get_dtype(cf.mixed_precision_dtype)
 

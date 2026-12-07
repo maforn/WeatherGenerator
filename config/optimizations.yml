@@ -26,7 +26,8 @@ source_tokens_in_mixed_precision: True
 
 # target coordinates in the mixed-precision dtype, converted in the data loader workers, for
 # streams with a linear coordinate embedding: the embedding and the decoder's AdaLayerNorms cast
-# them to it first anyway (smaller in shared memory, in the host-to-device copy and on the GPU)
+# them to it first anyway (smaller in shared memory, in the host-to-device copy and on the GPU,
+# where under FSDP the decoder units still make an fp32 copy in each forward)
 target_coords_in_mixed_precision: True
 
 # keep the source tokens in pinned CPU memory; the embedding copies them to the GPU when it
