@@ -68,7 +68,10 @@ from omegaconf import OmegaConf
 
 import weathergen.common.config as config
 import weathergen.model.attention as attention
-from weathergen.datasets.multi_stream_data_sampler import MultiStreamDataSampler
+from weathergen.datasets.multi_stream_data_sampler import (
+    MultiStreamDataSampler,
+    get_target_coords_dtype,
+)
 from weathergen.model.model_interface import init_model_and_shard
 from weathergen.model.norms import RMSNorm
 from weathergen.model.utils import apply_fct_to_blocks, set_to_eval
@@ -386,6 +389,14 @@ class NumericsStep:
         """
         state = self.computed_state()
         batch = torch.load(io.BytesIO(batch_bytes), weights_only=False)
+        # the stored batch has float32 target coordinates; with target_coords_in_mixed_precision
+        # the workers convert them (StreamData.add_target_coords)
+        for samples in (batch.source_samples, batch.target_samples):
+            for sample in samples.samples:
+                for name, stream_data in sample.streams_data.items():
+                    dtype = get_target_coords_dtype(self.cf, self.cf.streams[name])
+                    if stream_data is not None and dtype is not None:
+                        stream_data.target_coords = [t.to(dtype) for t in stream_data.target_coords]
         source_dtype = (
             self.trainer.mixed_precision_dtype
             if self.cf.get("source_tokens_in_mixed_precision", False)
