@@ -103,6 +103,10 @@ source_direct_build: True
 # pass instead of a boolean-mask assignment (same values)
 source_nan_to_num: True
 
+# data loader (with source_direct_build): build those tokens on this many threads in each worker,
+# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker)
+source_build_threads: 4
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
