@@ -104,3 +104,7 @@ fsdp_shard_embeds: True
 # its buffer scales with the cells per call (6.30 GiB with 2 chunks in a snapshot of set 004
 # with decoder_checkpoint_outer); 8 not measured yet
 ae_local_num_chunks: 8
+
+# target coordinates of a batch with one sample are used as they are, not copied by a torch.cat
+# that the checkpoint of the coordinate embedding keeps alive for the backward (same values)
+target_coords_no_copy: True
