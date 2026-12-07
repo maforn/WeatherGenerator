@@ -774,9 +774,13 @@ class DataReaderBase(metaclass=ABCMeta):
         """
 
         assert geoinfos.shape[-1] == len(self.geoinfo_idx), "incorrect number of geoinfo channels"
-        mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
-        if self.normalize_geoinfos_in_place and geoinfos.dtype == mean.dtype == stdev.dtype:
+        if (
+            self.normalize_geoinfos_in_place
+            and len(self.geoinfo_idx) > 0
+            and geoinfos.dtype == self.mean_geoinfo.dtype == self.stdev_geoinfo.dtype
+        ):
             # all channels at once with the same float operations as the loop below
+            mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
             if self.normalize_threads > 1 and geoinfos.ndim == 2:
                 stdev = np.where(np.isclose(stdev, 0), 1.0, stdev)
                 return _sub_div_threads(geoinfos, mean, stdev, self.normalize_threads)

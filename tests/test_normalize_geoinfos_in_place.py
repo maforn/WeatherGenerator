@@ -1,7 +1,8 @@
 """`normalize_geoinfos_in_place`: DataReaderBase.normalize_geoinfos (of an obs reader here) gives
 the same values with all channels at once as with the loop over channels: float32 statistics (as
 the obs readers), a channel with zero stdev, NaNs, row- and column-major geoinfos, no geoinfo
-channels, and float64 statistics (which keep the loop)."""
+channels, and float64 statistics (which keep the loop). A reader without geoinfo channels and
+without their statistics (as DataReaderFesom) returns its geoinfos unchanged, flag off and on."""
 
 import numpy as np
 import pytest
@@ -39,3 +40,13 @@ def test_same_values(stats_dtype, num_channels, order):
     )
     assert off.dtype == on.dtype and off.shape == on.shape
     assert np.array_equal(off, on, equal_nan=True)
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_no_geoinfo_channels_without_statistics(in_place):
+    reader = object.__new__(DataReaderObs)
+    reader.geoinfo_idx = []
+    reader.normalize_geoinfos_in_place = in_place
+    geoinfos = np.zeros((10, 0), dtype=np.float32)
+    geoinfos.flags.writeable = False
+    assert reader.normalize_geoinfos(geoinfos) is geoinfos
