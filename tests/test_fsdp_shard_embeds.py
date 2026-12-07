@@ -115,7 +115,9 @@ def _spawn(tmp_path, shard):
     return torch.load(out)
 
 
-def test_fsdp_shard_embeds(tmp_path):
+def test_fsdp_shard_embeds(tmp_path, monkeypatch):
+    # the ranks stay on the CPU also on a node with GPUs (FSDP would pick CUDA, one GPU for both)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     off, on = _spawn(tmp_path, False), _spawn(tmp_path, True)
 
     assert off["sharded"] == {"geo": False, "obs": False, "root": False}
