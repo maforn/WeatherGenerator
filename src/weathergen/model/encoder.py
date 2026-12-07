@@ -207,6 +207,15 @@ class EncoderModule(torch.nn.Module):
         # smaller flash-attn backward buffer, which pads every cell to 128 rows
         num_chunks = self.cf.get("ae_local_num_chunks") or (2 if self.cf.healpix_level <= 5 else 8)
         clen = self.num_healpix_cells // num_chunks
+        n = cell_lens.shape[0] // clen
+        # cell ranges of the chunks; make sure we properly catch all elements in last chunk
+        chunks = [(i * clen, (i + 1) * clen if i < n - 1 else cell_lens.shape[0]) for i in range(n)]
+        if self.cf.get("ae_local_num_chunks"):
+            # chunks of the cells with tokens only, so that every rank calls the engines' FSDP
+            # units equally often (an empty chunk is skipped below)
+            cells = cell_lens.nonzero()[:, 0].cpu()
+            parts = cells.tensor_split(min(n, len(cells))) if len(cells) else []
+            chunks = [(int(c[0]), int(c[-1]) + 1) for c in parts]
         tokens_global_unmasked = []
         posteriors = []
 
@@ -214,11 +223,9 @@ class EncoderModule(torch.nn.Module):
         # the backward instead of every block's input, for one more forward of the engine
         local_outer = self.cf.get("ae_local_checkpoint_outer", False)
 
-        for i in range(cell_lens.shape[0] // clen):
-            # make sure we properly catch all elements in last chunk
-            i_end = (i + 1) * clen if i < (cell_lens.shape[0] // clen) - 1 else cell_lens.shape[0]
+        for i0, i_end in chunks:
             l0, l1 = (
-                (0 if i == 0 else cell_lens[: i * clen].cumsum(0)[-1]),
+                (0 if i0 == 0 else cell_lens[:i0].cumsum(0)[-1]),
                 cell_lens[:i_end].cumsum(0)[-1],
             )
 
@@ -229,8 +236,8 @@ class EncoderModule(torch.nn.Module):
             if l0 == l1 or toks.shape[0] == 0:
                 continue
 
-            toks_global = tokens_global[i * clen : i_end]
-            cell_lens_cur = torch.cat([zero_pad, cell_lens[i * clen : i_end]])
+            toks_global = tokens_global[i0:i_end]
+            cell_lens_cur = torch.cat([zero_pad, cell_lens[i0:i_end]])
             q_cells_lens_cur = q_cells_lens[: cell_lens_cur.shape[0]]
 
             # local assimilation model
