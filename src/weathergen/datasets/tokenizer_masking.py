@@ -19,6 +19,7 @@ from weathergen.datasets.masking import Masker
 from weathergen.datasets.stream_data import SOURCE_MASK_VALUE
 from weathergen.datasets.tokenizer import Tokenizer
 from weathergen.datasets.tokenizer_utils import (
+    build_target_coords_table,
     encode_times_source,
     encode_times_source_runs,
     encode_times_target,
@@ -111,9 +112,23 @@ class TokenizerMasking(Tokenizer):
         self.hpy_sort_threads = hpy_sort_threads
         # tokenize_spacetime keeps only the coordinates of each time step
         self.tokenize_spacetime_coords_only = tokenize_spacetime_coords_only
+        # target local coordinates of the points of fixed grids, by stream (add_target_coords_table)
+        self.target_coords_tables = {}
         self.masker = masker
         self.rng = None
         self.token_size = None
+
+    def add_target_coords_table(self, stream_name, grid, num_geoinfos) -> None:
+        """Compute the target local coordinates of all points of the stream's grid once, for its
+        target windows (see build_target_coords_table)."""
+        self.target_coords_tables[stream_name] = build_target_coords_table(
+            grid,
+            self.hl_target,
+            num_geoinfos,
+            self.hpy_verts_rots_target,
+            self.hpy_verts_local_target,
+            self.hpy_nctrs_target,
+        )
 
     def reset_rng(self, rng) -> None:
         """
@@ -301,6 +316,7 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
             need_values=not self.target_requested_fields_only,
             counts_bincount=self.masked_counts_bincount,
+            coords_table=self.target_coords_tables.get(stream_info["name"]),
         )
 
         # the raw times and coords, and the order of the points, are what output writing needs,

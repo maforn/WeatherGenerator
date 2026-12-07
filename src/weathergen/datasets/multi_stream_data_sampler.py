@@ -237,6 +237,8 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.check_samples(self._get_fsm())
         self.streams_datasets = self._init_stream_datasets(cf)
         self.streams = cf.streams
+        if cf.get("target_coords_table", False):
+            self._add_target_coords_tables()
 
         # RNG seed setup, see _reset_rng()
         self.data_loader_rng_seed = cf.data_loading.rng_seed
@@ -371,6 +373,18 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             )
 
         return streams_datasets
+
+    def _add_target_coords_tables(self) -> None:
+        """The target local coordinates of the anemoi target grids, computed here once: the
+        workers fork from this process and share them."""
+        for stream_name, stream_ds in self.streams_datasets.items():
+            reader = stream_ds.readers[0]
+            if isinstance(reader, DataReaderAnemoi) and not is_stream_forcing(
+                stream_ds.info, self._stage
+            ):
+                self.tokenizer.add_target_coords_table(
+                    stream_name, reader._latlon, reader.get_geoinfo_size()
+                )
 
     def _reset_rng(self) -> np.random.Generator:
         """

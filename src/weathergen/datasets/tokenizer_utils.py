@@ -610,6 +610,7 @@ def tokenize_apply_mask_target(
     need_values=True,
     need_coords=True,
     counts_bincount=False,
+    coords_table=None,
 ):
     """
     Apply masking to the data.
@@ -687,6 +688,7 @@ def tokenize_apply_mask_target(
             hpy_verts_rots,
             hpy_verts_local,
             hpy_nctrs,
+            coords_table,
         )
         coords_local.requires_grad = False
     else:
@@ -743,10 +745,20 @@ def get_target_coords_local(
     verts_rots,
     verts_local,
     nctrs,
+    coords_table=None,
 ):
     """Generate local coordinates for target coords w.r.t healpix cell vertices and
     and for healpix cell vertices themselves
+
+    With coords_table (build_target_coords_table) holding all points, their rows come from it.
     """
+
+    if coords_table is not None:
+        a = _target_coords_from_table(
+            coords_table, stream_id, coords, target_geoinfos, target_times
+        )
+        if a is not None:
+            return a
 
     target_coords = s2tor3(*theta_phi_to_standard_coords(coords))
 
@@ -841,4 +853,58 @@ def get_target_coords_local(
     a[..., 96] = np.sin(coords[:, 1])
     a[..., 95] = np.cos(coords[:, 1])
 
+    return a
+
+
+def _coords_keys(coords: Tensor) -> Tensor:
+    """One int64 per point: the bits of its float32 latitude and longitude."""
+    bits = coords.contiguous().view(torch.int32).to(torch.int64)
+    return (bits[:, 0] << 32) | (bits[:, 1] & 0xFFFFFFFF)
+
+
+def build_target_coords_table(grid, hl, num_geoinfos, verts_rots, verts_local, nctrs):
+    """get_target_coords_local of all points of a grid (float32 lat, lon), with zero times and
+    geoinfos. The other columns depend only on the point (elementwise math on its coordinates and
+    on its cell, which they give), so target windows can take the rows of their points from here.
+    Returns the sorted keys of the points (_coords_keys) and their rows.
+    """
+    grid = torch.as_tensor(grid)
+    idxs_ord, counts = hpy_cell_splits(grid, hl)
+    grid = grid[torch.from_numpy(idxs_ord)]
+    rows = get_target_coords_local(
+        0,
+        hl,
+        torch.from_numpy(counts),
+        grid,
+        torch.zeros(len(grid), num_geoinfos),
+        torch.zeros(len(grid), 5),
+        verts_rots,
+        verts_local,
+        nctrs,
+    )
+    keys, order = torch.sort(_coords_keys(grid))
+    return keys, rows[order]
+
+
+def _target_coords_from_table(coords_table, stream_id, coords, target_geoinfos, target_times):
+    """get_target_coords_local from the rows of build_target_coords_table, or None if the table
+    does not hold every point or the columns do not match."""
+    keys, rows = coords_table
+    num_times = target_times.shape[1]
+    offset = 1 + num_times + target_geoinfos.shape[1]
+    if (
+        len(coords) == 0
+        or coords.dtype != torch.float32
+        or rows.shape[1] != offset + 99
+        or offset > 95  # columns 95-98 are written last, over the times and geoinfos
+    ):
+        return None
+    point_keys = _coords_keys(coords)
+    idxs = torch.searchsorted(keys, point_keys).clamp_(max=len(keys) - 1)
+    if not torch.equal(keys[idxs], point_keys):
+        return None
+    a = rows.index_select(0, idxs)
+    a[0, 0] = stream_id
+    a[:, 1 : 1 + num_times] = target_times
+    a[:, 1 + num_times : offset] = target_geoinfos
     return a
