@@ -203,8 +203,10 @@ class EncoderModule(torch.nn.Module):
         # combined cell lens for all tokens in batch across all input steps
         zero_pad = torch.zeros(1, device=tokens.device, dtype=torch.int32)
 
-        # subdivision factor for required splitting
-        clen = self.num_healpix_cells // (2 if self.cf.healpix_level <= 5 else 8)
+        # subdivision factor for required splitting; ae_local_num_chunks: more chunks for a
+        # smaller flash-attn backward buffer, which pads every cell to 128 rows
+        num_chunks = self.cf.get("ae_local_num_chunks") or (2 if self.cf.healpix_level <= 5 else 8)
+        clen = self.num_healpix_cells // num_chunks
         tokens_global_unmasked = []
         posteriors = []
 

@@ -98,3 +98,9 @@ decoder_checkpoint_outer: True
 # embedding instead of staying on every GPU until the end of the backward (root FSDP group)
 # requires: FSDP (with_ddp and with_fsdp, several GPUs)
 fsdp_shard_embeds: True
+
+# run the local assimilation over this many chunks of cells (per input step and sample) instead
+# of 2 (HEALPix level <= 5) or 8: the flash-attn varlen backward pads every cell to 128 rows, so
+# its buffer scales with the cells per call (6.30 GiB with 2 chunks in a snapshot of set 004
+# with decoder_checkpoint_outer); 8 not measured yet
+ae_local_num_chunks: 8
