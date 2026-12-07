@@ -261,6 +261,22 @@ class ReaderData:
         return self
 
 
+def shuffle_idxs(rng, shuffle: bool, num_subset: int, num_datapoints: int) -> NDArray | None:
+    """The rows that ReaderData.shuffle(rng, shuffle, num_subset) keeps of num_datapoints rows,
+    with the same draw; None when it keeps every row in its order (and draws nothing)."""
+    if num_subset < 0 and shuffle is False:
+        return None
+    if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
+        return None
+    if num_subset == -1 and shuffle is True:
+        num_subset = num_datapoints
+    num_subset = min(num_subset, num_datapoints)
+    idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
+    if shuffle is False:
+        idxs_subset = np.sort(idxs_subset)
+    return idxs_subset
+
+
 def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
     """
     Check that ReaderData is valid
@@ -318,6 +334,7 @@ class DataReaderBase(metaclass=ABCMeta):
     normalize_geoinfos_in_place = False
     reader_torch_ops = False
     obs_columns_take_threads = 0
+    target_subsample_in_reader = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
@@ -425,6 +442,11 @@ class DataReaderBase(metaclass=ABCMeta):
             rdata = self._get(idx, self.target_idx)
 
         return rdata
+
+    def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
+        """get_target(idx).shuffle(rng, shuffle, num_subset); readers that can keep only those
+        rows while reading override it (the same rows and the same draw)"""
+        return self.get_target(idx).shuffle(rng, shuffle, num_subset)
 
     def get_target_points(self, idx: TIndex) -> ReaderData:
         """
