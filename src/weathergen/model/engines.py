@@ -68,12 +68,17 @@ def forward_hooks_in_recompute(module: nn.Module) -> None:
     recomputes it, FSDP skips the pre-forward hook (weight all-gather and cast of the inputs to
     the parameter dtype) of the modules that are already in their backward from a later call,
     so they would run on sharded weights or with float32 inputs. Setting them back to idle lets
-    the recompute run the hooks as the forward did."""
+    the recompute run the hooks as the forward did. A module whose own backward is running keeps
+    its state: its weights are gathered, and the full pre-forward would make it FSDP's forward
+    root until the next step, so that the root's pre-forward would be skipped."""
     if torch._C._current_graph_task_id() == -1:  # not inside a backward pass
         return
     for m in module.modules():
         if isinstance(m, FSDPModule):
             state = m._get_fsdp_state()
+            group = state._fsdp_param_group
+            if group is not None and group._training_state == TrainingState.PRE_BACKWARD:
+                continue
             if state._training_state == TrainingState.PRE_BACKWARD:
                 state._training_state = TrainingState.IDLE
 
