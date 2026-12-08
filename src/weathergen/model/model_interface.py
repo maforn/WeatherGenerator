@@ -222,9 +222,12 @@ def init_model_and_shard(
 
         if cf.get("fsdp_shard_embeds", False):
             linear_bf16 = cf.get("fsdp_shard_embeds_bf16", False)
-            assert not linear_bf16 or (
-                cf.with_mixed_precision and cf.mixed_precision_dtype == "bf16"
-            ), "fsdp_shard_embeds_bf16 needs with_mixed_precision and mixed_precision_dtype bf16"
+            if linear_bf16 and not (cf.with_mixed_precision and cf.mixed_precision_dtype == "bf16"):
+                logger.warning(
+                    "fsdp_shard_embeds_bf16 is ignored: it needs with_mixed_precision and "
+                    "mixed_precision_dtype bf16"
+                )
+                linear_bf16 = False
             shard_stream_embeds(model.encoder.embed_engine, offload_policy, linear_bf16)
 
     if with_ddp and with_fsdp:
