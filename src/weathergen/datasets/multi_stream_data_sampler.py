@@ -11,6 +11,7 @@ import dataclasses
 import logging
 import pathlib
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -65,13 +66,14 @@ def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
 
 
 def collect_datasources(
-    stream_datasets: list, idx: int, type: str, rng, with_values: bool = True
+    stream_datasets: list, idx: int, type: str, rng, with_values: bool = True, reads=None
 ) -> IOReaderData:
     """
     Utility function to collect all sources / targets from streams list
 
     rng and num_subset are used to drop data; with_values=False collects the target points
-    without their values (inference without targets)
+    without their values (inference without targets); reads: the reads done ahead, by
+    (id(reader), type, idx) (stream_read_ahead)
     """
 
     rdatas = []
@@ -98,6 +100,8 @@ def collect_datasources(
             # the reader keeps only the rows the shuffle below would keep, with the same draw
             rdata = ds.get_target_subset(idx, rng, shuffle, num_subset)
             shuffle, num_subset = False, -1
+        elif reads is not None and (id(ds), type, idx) in reads:
+            rdata = reads.pop((id(ds), type, idx)).result()
         else:
             rdata = get_reader_data(idx)
         with io_timer(sname, f"{type} shuffle + remove nan coords"):
@@ -131,6 +135,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
+        self.stream_read_ahead = cf.get("stream_read_ahead", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -655,7 +660,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         return stream_data
 
-    def _get_data_windows(self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+    def _get_data_windows(
+        self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds, reads=None
+    ):
         """
         Collect all data needed for current stream to potentially amortize costs by
         generating multiple samples
@@ -668,7 +675,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             for idx in range(base_idx - num_steps_input_max + 1, base_idx + 1):
                 # TODO: check that we are not out of bounds when we go back in time
 
-                rdata = collect_datasources(stream_ds, idx, "source", self.rng)
+                rdata = collect_datasources(stream_ds, idx, "source", self.rng, reads=reads)
 
                 if rdata.is_empty():
                     # work around for https://github.com/pytorch/pytorch/issues/158719
@@ -695,7 +702,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 step_forecast_dt = base_idx + (self.time_step * timestep_idx) // self.step_timedelta
 
                 rdata = collect_datasources(
-                    stream_ds, step_forecast_dt, "target", self.rng, with_values
+                    stream_ds, step_forecast_dt, "target", self.rng, with_values, reads
                 )
 
                 if rdata.is_empty():
@@ -714,6 +721,56 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 output_data += [rdata]
 
         return (input_data, output_data)
+
+    def _data_window_idxs(self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+        """The source and the target windows that _get_data_windows reads"""
+        source_idxs, target_idxs = [], []
+        if not is_stream_diagnostic(stream_ds[0].stream_info, self._stage):
+            source_idxs = list(range(base_idx - num_steps_input_max + 1, base_idx + 1))
+        if not is_stream_forcing(stream_ds[0].stream_info, self._stage):
+            num_output_steps = self._get_output_length(num_forecast_steps)
+            for timestep_idx in range(self.output_offset, num_output_steps):
+                target_idxs += [base_idx + (self.time_step * timestep_idx) // self.step_timedelta]
+        return source_idxs, target_idxs
+
+    def _submit_reads(self, pool, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+        """The reads of _get_data_windows for stream_ds, submitted to pool in the same order, by
+        (id(reader), type, idx). get_source, get_target and get_target_points draw no random
+        numbers; the reads of target_subsample_in_reader do, so they are left out."""
+        source_idxs, target_idxs = self._data_window_idxs(
+            base_idx, num_forecast_steps, num_steps_input_max, stream_ds
+        )
+        with_values = self.mode_cfg.get("with_targets", True)
+        reads = {}
+        for type, idxs in (("source", source_idxs), ("target", target_idxs)):
+            for idx in idxs:
+                for ds in stream_ds:
+                    if type == "source":
+                        get_reader_data = ds.get_source
+                    elif with_values and ds.target_subsample_in_reader:
+                        continue
+                    else:
+                        get_reader_data = ds.get_target if with_values else ds.get_target_points
+                    reads[(id(ds), type, idx)] = pool.submit(get_reader_data, idx)
+        return reads
+
+    def _streams_reads_ahead(self, base_idx, num_forecast_steps, num_steps_input_max):
+        """For each stream, the reads of its windows done ahead (None: _get_data_windows reads
+        them). With stream_read_ahead, the reads of the next stream go to a thread when a stream is
+        yielded, so they run while it is read, tokenized and built; the random draws and their
+        order stay as they are. Teacher windows (teacher_time_offset) are read in place."""
+        streams = [stream.readers for stream in self.streams_datasets.values()]
+        if not self.stream_read_ahead or self.teacher_time_offset > 0 or not streams:
+            yield from [None] * len(streams)
+            return
+        args = (base_idx, num_forecast_steps, num_steps_input_max)
+        with ThreadPoolExecutor(1) as pool:
+            reads = None
+            for readers in streams[1:]:
+                ahead = self._submit_reads(pool, *args, readers)
+                yield reads
+                reads = ahead
+            yield reads
 
     def _get_source_target_masks(self, training_mode):
         """
@@ -816,25 +873,28 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             for sample in batch.source_samples.samples + batch.target_samples.samples:
                 sample.update_sample_meta_info({"timestamp": timestamp})
 
+        # max number of input steps
+        input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
+        assert input_steps.min() == input_steps.max(), (
+            "Number of input steps has to be constant across configs."
+        )
+        assert input_steps.min(), "Number of input steps has to be greater than zero."
+        i_max = input_steps.max().item()
+
         # for all streams
-        for stream_name, stream_ds in self.streams_datasets.items():
+        streams_reads = self._streams_reads_ahead(idx, num_forecast_steps, i_max)
+        for (stream_name, stream_ds), reads in zip(
+            self.streams_datasets.items(), streams_reads, strict=True
+        ):
             stream_info = self.streams[stream_name]
             # source to target mapping is identical for all streams, see above
             (target_masks, source_masks, _) = masks_streams[stream_name]
 
-            # max number of input steps
-            input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
-            assert input_steps.min() == input_steps.max(), (
-                "Number of input steps has to be constant across configs."
-            )
-            assert input_steps.min(), "Number of input steps has to be greater than zero."
-
             # input_data and output_data is conceptually consecutive but differs
             # in source and target channels; overlap in one window when self.output_offset=0
-            i_max = input_steps.max().item()
             with io_timer(stream_name, "get data windows (read + preprocess)"):
                 (input_data, output_data) = self._get_data_windows(
-                    idx, num_forecast_steps, i_max, stream_ds.readers
+                    idx, num_forecast_steps, i_max, stream_ds.readers, reads
                 )
 
             # When teacher_time_offset > 0, load a separate set of data windows
