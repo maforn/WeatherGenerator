@@ -104,7 +104,8 @@ source_direct_build: True
 source_nan_to_num: True
 
 # data loader (with source_direct_build): build those tokens on this many threads in each worker,
-# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker)
+# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker:
+# with loader_worker_num_threads the build stays serial)
 source_build_threads: 4
 
 # EMA weights in pinned CPU memory
