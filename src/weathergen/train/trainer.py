@@ -788,6 +788,17 @@ class Trainer(TrainerBase):
         # training loop
         self.t_start = time.time()
         gc_every_step = self.cf.get("train_gc_collect_every_step", False)
+        release_targets = self.cf.get("release_targets_before_backward", False)
+        if release_targets:
+            calculators = [
+                *self.target_and_aux_calculators.values(),
+                *self.target_and_aux_calculators_val.values(),
+            ]
+            if not all(isinstance(c, PhysicalTargetAndAux) for c in calculators):
+                raise ValueError(
+                    "release_targets_before_backward supports only the Physical "
+                    "target_and_aux_calc: turn it off for teacher or diffusion targets"
+                )
         for bidx, batch in self.train_batches(dataset_iter):
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
@@ -859,6 +870,15 @@ class Trainer(TrainerBase):
                 target_aux.update_state_pre_backward(self.cf.general.istep, batch, self.model)
                 for _, target_aux in self.target_and_aux_calculators_val.items()
             ]
+
+            if release_targets and not self.collapse_monitor.should_compute(self.cf.general.istep):
+                # from here on only the collapse monitor reads these (the recompute in the
+                # backward reads only the source tokens); emptied in place, since a reference
+                # cycle can keep the objects themselves alive (see gc_every_step)
+                batch.release_targets()
+                preds.physical.clear()
+                preds.latent.clear()
+                targets_and_auxs.clear()
 
             # backward pass
             for optimizer in self.optimizers:

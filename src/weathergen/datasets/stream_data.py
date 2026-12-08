@@ -200,6 +200,12 @@ class StreamData:
             self.target_coords[step] = torch.empty(0)
             self.target_coords_lens[step] = torch.empty(0, dtype=torch.int32)
 
+    def clear_targets(self) -> None:
+        """Release the target tokens and decoder coordinates of all forecast steps."""
+        self.clear_target_coordinates(range(self.output_steps))
+        for step in range(self.output_steps):
+            self.target_tokens[step] = torch.empty(0)
+
     def add_source(
         self,
         stage: Stage,
