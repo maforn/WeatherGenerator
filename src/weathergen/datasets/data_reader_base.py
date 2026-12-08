@@ -364,6 +364,7 @@ class DataReaderBase(metaclass=ABCMeta):
     normalize_threads = 0
     nan_filter_by_column = False
     nan_filter_any_first = False
+    target_subset_take_threads = 0
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
