@@ -163,8 +163,10 @@ def test_same_results_and_targets_freed_before_backward(monkeypatch):
         assert all(torch.equal(a, b) for a, b in pairs), key
 
 
-def test_refuses_other_target_calculators(monkeypatch):
-    trainer, _ = _trainer(True, monkeypatch)
+def test_ignored_with_other_target_calculators(monkeypatch, caplog):
+    trainer, record = _trainer(True, monkeypatch)
     trainer.target_and_aux_calculators_val = {"teacher": TargetAndAuxModuleBase(None, None)}
-    with pytest.raises(ValueError, match="release_targets_before_backward"):
-        trainer.train(0)
+    trainer.train(0)
+
+    assert record["alive"] == [[True] * 4] * 3
+    assert "release_targets_before_backward is ignored" in caplog.text

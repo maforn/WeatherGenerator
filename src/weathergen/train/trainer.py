@@ -795,10 +795,11 @@ class Trainer(TrainerBase):
                 *self.target_and_aux_calculators_val.values(),
             ]
             if not all(isinstance(c, PhysicalTargetAndAux) for c in calculators):
-                raise ValueError(
-                    "release_targets_before_backward supports only the Physical "
-                    "target_and_aux_calc: turn it off for teacher or diffusion targets"
+                logger.warning(
+                    "release_targets_before_backward is ignored: it supports only the Physical "
+                    "target_and_aux_calc"
                 )
+                release_targets = False
         for bidx, batch in self.train_batches(dataset_iter):
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
