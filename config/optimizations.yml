@@ -181,6 +181,10 @@ hpy_sort_threads: 4
 # of cells; same order
 hpy_sort_chunks: True
 
+# data loader: the points sorted by healpix cell are placed into their token slots with one boolean
+# mask (hpy_splits), and without padding split with no buffer; same tokens and lengths
+hpy_splits_masked: True
+
 # data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
 # the only field the tokenization reads, and with one time step no mask at all; same tokens
 tokenize_spacetime_coords_only: True

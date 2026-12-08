@@ -282,6 +282,38 @@ def hpy_cell_splits(
     return idxs_ord, counts
 
 
+def _hpy_splits_masked(points, counts, token_size, pad_tokens):
+    """The tokens and lengths of hpy_splits from the shifted points in cell order. With padding
+    the slots of a cell are its points, then its padding, so one boolean mask places all points;
+    without padding the tokens are views of the points."""
+    tokens_per_cell = -(-counts // token_size)
+    token_ends = np.cumsum(tokens_per_cell)
+    token_starts = (token_ends - tokens_per_cell).tolist()
+    if pad_tokens:
+        runs = np.stack([counts, tokens_per_cell * token_size - counts], axis=1).reshape(-1)
+        is_point = np.repeat(np.tile([True, False], len(counts)), runs)
+        flat = np.zeros(len(is_point), dtype=np.int64)
+        flat[is_point] = points
+        tokens = torch.from_numpy(flat).view(-1, token_size).unbind(0)
+        idxs_ord_lens = [[token_size] * num for num in tokens_per_cell.tolist()]
+    else:
+        token_lens = np.full(int(token_ends[-1]), token_size, dtype=np.int64)
+        filled = counts > 0
+        last = (token_ends - 1)[filled]
+        token_lens[last] = counts[filled] - (tokens_per_cell[filled] - 1) * token_size
+        lens = token_lens.tolist()
+        tokens = torch.split(torch.from_numpy(points), lens)
+        idxs_ord_lens = [
+            lens[start:end] for start, end in zip(token_starts, token_ends.tolist(), strict=True)
+        ]
+
+    idxs_ord = [
+        list(tokens[start : start + num]) if num > 0 else []
+        for start, num in zip(token_starts, tokens_per_cell.tolist(), strict=True)
+    ]
+    return idxs_ord, idxs_ord_lens
+
+
 def hpy_splits(
     coords: torch.Tensor,
     hl: int,
@@ -292,6 +324,7 @@ def hpy_splits(
     ang2pix_threads: int = 0,
     sort_threads: int = 0,
     sort_chunks: bool = False,
+    splits_masked: bool = False,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -303,7 +336,8 @@ def hpy_splits(
     the padding row the caller prepends) and every token has length
     ``token_size``. Otherwise indices are ``index + offset_step`` and the last
     token of a cell may be shorter. ``offset_step`` shifts later time steps onto
-    the full stream.
+    the full stream. ``splits_masked`` builds the same tokens and lengths with one
+    boolean mask of the point slots (_hpy_splits_masked).
 
     Returns:
         idxs_ord: per cell, a list of index tensors (one per token)
@@ -320,6 +354,8 @@ def hpy_splits(
         return [[] for _ in range(num_cells)], [[] for _ in range(num_cells)]
 
     offset = (1 if pad_tokens else 0) + offset_step
+    if splits_masked:
+        return _hpy_splits_masked(idxs_ord_flat + offset, counts, token_size, pad_tokens)
 
     tokens_per_cell = -(-counts // token_size)
     slots_per_cell = tokens_per_cell * token_size if pad_tokens else counts
@@ -370,6 +406,7 @@ def tokenize_space(
     ang2pix_threads=0,
     sort_threads=0,
     sort_chunks=False,
+    splits_masked=False,
 ):
     """Process one window into tokens"""
 
@@ -384,6 +421,7 @@ def tokenize_space(
         ang2pix_threads,
         sort_threads,
         sort_chunks,
+        splits_masked,
     )
 
     return idxs_ord, idxs_ord_lens
@@ -399,6 +437,7 @@ def tokenize_spacetime(
     sort_threads=0,
     coords_only=False,
     sort_chunks=False,
+    splits_masked=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately. With ``coords_only`` each time step keeps only its coordinates, the only field
@@ -433,6 +472,7 @@ def tokenize_spacetime(
             ang2pix_threads,
             sort_threads,
             sort_chunks,
+            splits_masked,
         )
 
         # collect data for all time steps

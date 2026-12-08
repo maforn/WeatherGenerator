@@ -91,6 +91,7 @@ class TokenizerMasking(Tokenizer):
         tokenize_spacetime_coords_only: bool = False,
         source_build_threads: int = 0,
         hpy_sort_chunks: bool = False,
+        hpy_splits_masked: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -120,6 +121,8 @@ class TokenizerMasking(Tokenizer):
         self.source_build_threads = source_build_threads
         # the cell ids and the key sort on those threads chunk by chunk (see hpy_cell_splits)
         self.hpy_sort_chunks = hpy_sort_chunks
+        # the sorted points placed into their token slots with one boolean mask (see hpy_splits)
+        self.hpy_splits_masked = hpy_splits_masked
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -172,6 +175,7 @@ class TokenizerMasking(Tokenizer):
                 ang2pix_threads=self.hpy_ang2pix_threads,
                 sort_threads=self.hpy_sort_threads,
                 sort_chunks=self.hpy_sort_chunks,
+                splits_masked=self.hpy_splits_masked,
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 
