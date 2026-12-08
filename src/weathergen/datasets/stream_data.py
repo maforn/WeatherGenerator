@@ -63,6 +63,7 @@ class StreamData:
         output_steps: int,
         healpix_cells: int,
         source_dtype: torch.dtype | None = None,
+        target_nan_first_value: bool = False,
     ) -> None:
         """
         StreamData object
@@ -81,6 +82,9 @@ class StreamData:
         source_dtype : torch.dtype | None
             If given, the source tokens are converted to it when they are added, i.e. in the
             data loader worker. None keeps them as produced by the tokenizer.
+        target_nan_first_value : bool
+            target_nan answers False from a first value that is not NaN, without concatenating
+            the target tokens (`target_nan_first_value`)
 
         Returns
         -------
@@ -89,6 +93,7 @@ class StreamData:
 
         self.mask_value = SOURCE_MASK_VALUE
         self.source_dtype = source_dtype
+        self.target_nan_first_value = target_nan_first_value
 
         self.input_steps = input_steps
         self.output_steps = output_steps
@@ -443,6 +448,10 @@ class StreamData:
             True if target is empty for stream, else False
         """
 
+        if self.target_nan_first_value and any(
+            t.numel() > 0 and not torch.isnan(t[(0,) * t.dim()]) for t in self.target_tokens
+        ):
+            return torch.tensor(False)
         is_nan = torch.isnan(torch.cat(self.target_tokens))
         return is_nan.all() if len(is_nan) > 0 else False
 

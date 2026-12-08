@@ -88,3 +88,7 @@ fsdp_cpu_offload_num_threads: 16
 # data loader: the sampler drops its reference to each batch right after yielding it, so a
 # worker does not keep its previous batch while it builds the next one
 release_yielded_batch: True
+
+# data loader: the batch's NaN check stops at the first target value that is not NaN, instead
+# of concatenating each stream's target tokens and testing all of them (same answer)
+target_nan_first_value: True

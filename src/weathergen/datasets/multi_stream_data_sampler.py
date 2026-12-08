@@ -125,6 +125,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mini_epoch = 0
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
+        self.target_nan_first_value = cf.get("target_nan_first_value", False)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
@@ -620,6 +621,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             num_output_steps,
             self.num_healpix_cells,
             source_dtype=self.source_dtype,
+            target_nan_first_value=self.target_nan_first_value,
         )
 
         sname = stream_info["name"]
