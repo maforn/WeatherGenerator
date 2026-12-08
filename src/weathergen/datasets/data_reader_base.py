@@ -9,6 +9,7 @@
 
 import logging
 from abc import abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -310,6 +311,21 @@ def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
     )
 
 
+def _sub_div_threads(data, mean, stdev, num_threads):
+    """``data -= mean; data /= stdev`` on num_threads ranges of rows at once: the same ufuncs on
+    each element (they release the GIL)"""
+
+    def sub_div(a, b):
+        rows = data[a:b]
+        np.subtract(rows, mean, out=rows)
+        np.divide(rows, stdev, out=rows)
+
+    bounds = np.linspace(0, len(data), num_threads + 1).astype(int).tolist()
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(sub_div, bounds[:-1], bounds[1:]))
+    return data
+
+
 class DataReaderBase(metaclass=ABCMeta):
     """
     Base class for data readers.
@@ -327,6 +343,7 @@ class DataReaderBase(metaclass=ABCMeta):
     reader_torch_ops = False
     obs_columns_take_threads = 0
     target_subsample_in_reader = False
+    normalize_threads = 0
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
@@ -602,6 +619,7 @@ class DataReaderBase(metaclass=ABCMeta):
         stdev: NDArray[np.floating],
         name: str,
         torch_ops: bool = False,
+        num_threads: int = 0,
     ) -> NDArray[DType]:
         """
         Helper function to normalize data
@@ -620,6 +638,9 @@ class DataReaderBase(metaclass=ABCMeta):
             name of the data (for error messages)
         torch_ops :
             in-place path as torch ops, on the torch threads (reader_torch_ops)
+        num_threads :
+            otherwise the in-place path on this many threads, each on a range of rows
+            (normalize_threads)
 
         Returns
         -------
@@ -641,6 +662,8 @@ class DataReaderBase(metaclass=ABCMeta):
             if torch_ops and data.flags.writeable:
                 data_t = torch.from_numpy(data)
                 data_t.sub_(torch.from_numpy(mean_vec)).div_(torch.from_numpy(std_vec))
+            elif num_threads > 1 and data.ndim == 2:
+                _sub_div_threads(data, mean_vec, std_vec, num_threads)
             else:
                 data -= mean_vec
                 data /= std_vec
@@ -726,6 +749,9 @@ class DataReaderBase(metaclass=ABCMeta):
         mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
         if self.normalize_geoinfos_in_place and geoinfos.dtype == mean.dtype == stdev.dtype:
             # all channels at once with the same float operations as the loop below
+            if self.normalize_threads > 1 and geoinfos.ndim == 2:
+                stdev = np.where(np.isclose(stdev, 0), 1.0, stdev)
+                return _sub_div_threads(geoinfos, mean, stdev, self.normalize_threads)
             geoinfos -= mean
             geoinfos /= np.where(np.isclose(stdev, 0), 1.0, stdev)
             return geoinfos
@@ -750,7 +776,13 @@ class DataReaderBase(metaclass=ABCMeta):
         Normalized source data
         """
         return self._normalize(
-            source, self.source_idx, self.mean, self.stdev, "source", self.reader_torch_ops
+            source,
+            self.source_idx,
+            self.mean,
+            self.stdev,
+            "source",
+            self.reader_torch_ops,
+            self.normalize_threads,
         )
 
     def normalize_target_channels(self, target: NDArray[DType]) -> NDArray[DType]:
@@ -767,7 +799,13 @@ class DataReaderBase(metaclass=ABCMeta):
         Normalized target data
         """
         return self._normalize(
-            target, self.target_idx, self.mean, self.stdev, "target", self.reader_torch_ops
+            target,
+            self.target_idx,
+            self.mean,
+            self.stdev,
+            "target",
+            self.reader_torch_ops,
+            self.normalize_threads,
         )
 
     def denormalize_source_channels(self, source: NDArray[DType]) -> NDArray[DType]:
