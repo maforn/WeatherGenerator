@@ -19,6 +19,7 @@ its own weights gathered.
 """
 
 import datetime
+import gc
 import os
 
 import torch
@@ -105,6 +106,10 @@ def _run(rank, world_size, store, out, shard):
     dist.all_gather(losses, loss.detach())
     if rank == 0:
         torch.save({"losses": losses, "grads": grads, "sharded": sharded}, out)
+    # the FSDP state (in reference cycles) holds the process group: free it so that
+    # destroy_process_group() stops the gloo threads, which abort the rank if alive at exit
+    del root, loss
+    gc.collect()
     dist.destroy_process_group()
 
 
