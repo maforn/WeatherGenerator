@@ -58,6 +58,11 @@ decoder_num_chunks: 2
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
 
+# free the step's target tokens and coordinates, predictions and targets before the backward
+# instead of keeping them through it (Physical target_and_aux_calc only; not on the steps that
+# compute the collapse metrics)
+release_targets_before_backward: True
+
 # data loader: each of the two target tokenizer calls computes only the fields its caller
 # uses (values or coordinates)
 target_requested_fields_only: True

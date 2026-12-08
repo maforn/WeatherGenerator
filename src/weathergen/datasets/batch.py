@@ -487,6 +487,14 @@ class ModelBatch:
         """Release decoder coordinates after output for a forecast chunk was written."""
         self.source_samples.clear_target_coordinates(target_steps)
 
+    def release_targets(self) -> None:
+        """Release the target tokens and coordinates of all samples; the source tokens stay."""
+        for samples in (self.source_samples, self.target_samples):
+            for sample in samples.samples:
+                for stream_data in sample.streams_data.values():
+                    if stream_data is not None:
+                        stream_data.clear_targets()
+
     def add_source_stream(
         self,
         source_sample_idx: int,
