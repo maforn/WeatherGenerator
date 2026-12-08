@@ -30,6 +30,7 @@ from weathergen.model.attention import (
     MultiSelfAttentionHeadLocal,
     MultiSelfAttentionHeadVarlen,
 )
+from weathergen.model.embeddings import StreamEmbedLinear
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, ModelParams
 from weathergen.model.utils import (
@@ -66,14 +67,28 @@ def _has_trainable_params(module: torch.nn.Module) -> bool:
     return any(p.requires_grad for p in module.parameters())
 
 
-def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy) -> None:
+def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy, linear_bf16=False) -> None:
     """fsdp_shard_embeds: each stream embedding as its own FSDP unit, in fp32 as in the root
     group. The root keeps its gathered weights from the forward to the end of the backward; a
     unit frees them after its forward and gathers them again for its backward. Every rank must
-    run every embedding (empty sources are spoofed, see MultiStreamDataSampler)."""
+    run every embedding (empty sources are spoofed, see MultiStreamDataSampler).
+
+    linear_bf16 (fsdp_shard_embeds_bf16): the linear embeddings gather their weights in bf16,
+    as bf16 autocast casts them anyway, and reduce their gradients in fp32: the same results
+    with half the gathered weights and gradients. Calls before one backward then add up their
+    gradients in bf16, as calls sharing autocast's cached cast do: exact if an embedding runs
+    once per step (as in training) or all its calls are in one autocast region."""
     for embed in embed_engine.embeds.values():
         if _has_trainable_params(embed):
-            fully_shard(embed, offload_policy=offload_policy)
+            if linear_bf16 and isinstance(embed, StreamEmbedLinear):
+                bf16 = MixedPrecisionPolicy(
+                    param_dtype=torch.bfloat16,
+                    reduce_dtype=torch.float32,
+                    cast_forward_inputs=False,
+                )
+                fully_shard(embed, offload_policy=offload_policy, mp_policy=bf16)
+            else:
+                fully_shard(embed, offload_policy=offload_policy)
 
 
 def init_model_and_shard(
@@ -206,7 +221,14 @@ def init_model_and_shard(
                 fully_shard(module, **full_precision_fsdp_kwargs)
 
         if cf.get("fsdp_shard_embeds", False):
-            shard_stream_embeds(model.encoder.embed_engine, offload_policy)
+            linear_bf16 = cf.get("fsdp_shard_embeds_bf16", False)
+            if linear_bf16 and not (cf.with_mixed_precision and cf.mixed_precision_dtype == "bf16"):
+                logger.warning(
+                    "fsdp_shard_embeds_bf16 is ignored: it needs with_mixed_precision and "
+                    "mixed_precision_dtype bf16"
+                )
+                linear_bf16 = False
+            shard_stream_embeds(model.encoder.embed_engine, offload_policy, linear_bf16)
 
     if with_ddp and with_fsdp:
         fully_shard(model, offload_policy=offload_policy)

@@ -120,3 +120,9 @@ ae_local_num_chunks: 8
 # target coordinates of a batch with one sample are used as they are, not copied by a torch.cat
 # that the checkpoint of the coordinate embedding keeps alive for the backward (same values)
 target_coords_no_copy: True
+
+# with fsdp_shard_embeds: the linear stream embeddings gather their weights in bf16 (the cast
+# autocast makes anyway) and reduce their gradients in fp32: half the gathered weights and
+# gradients, same results
+# requires: fsdp_shard_embeds, with_mixed_precision and mixed_precision_dtype bf16
+fsdp_shard_embeds_bf16: True
