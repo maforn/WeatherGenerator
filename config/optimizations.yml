@@ -84,6 +84,10 @@ reader_torch_ops: True
 # a range of rows; same arrays
 obs_columns_take_threads: 4
 
+# data loader: normalize the data and geoinfos of the readers in place on this many threads in each
+# worker, each on a range of rows (not with reader_torch_ops); same values
+normalize_threads: 4
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
