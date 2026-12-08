@@ -78,6 +78,10 @@ source_direct_build: True
 # instead of with any() over each short row (the same rows)
 nan_filter_by_column: True
 
+# data loader: the NaN filter of the readers' rows first looks for any NaN with one min per array;
+# without one it keeps every row without a NaN mask of each row (the same rows)
+nan_filter_any_first: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)

@@ -94,7 +94,7 @@ def test_the_columns_replace_any(flag):
 class _Reader:
     """a reader in collect_datasources, with the flag set as the sampler does"""
 
-    skip_all_valid_filter_copy = False
+    skip_all_valid_filter_copy = nan_filter_any_first = False
 
     def __init__(self, nan_filter_by_column):
         self.nan_filter_by_column = nan_filter_by_column
@@ -113,9 +113,9 @@ class _Reader:
 def test_collect_datasources_passes_the_flag(monkeypatch):
     flags, remove = [], ReaderData.remove_nan_coords_and_geoinfos
 
-    def spy(self, skip_all_valid_filter_copy=False, nan_filter_by_column=False):
+    def spy(self, skip_all_valid_filter_copy=False, nan_filter_by_column=False, *args):
         flags.append(nan_filter_by_column)
-        return remove(self, skip_all_valid_filter_copy, nan_filter_by_column)
+        return remove(self, skip_all_valid_filter_copy, nan_filter_by_column, *args)
 
     monkeypatch.setattr(ReaderData, "remove_nan_coords_and_geoinfos", spy)
     off, on = (

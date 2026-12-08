@@ -97,7 +97,7 @@ def collect_datasources(
         rdata = get_reader_data(idx)
         with io_timer(sname, f"{type} shuffle + remove nan coords"):
             rdata = rdata.shuffle(rng, shuffle, num_subset).remove_nan_coords_and_geoinfos(
-                ds.skip_all_valid_filter_copy, ds.nan_filter_by_column
+                ds.skip_all_valid_filter_copy, ds.nan_filter_by_column, ds.nan_filter_any_first
             )
         with io_timer(sname, f"{type} normalize"):
             rdata.data = normalize_channels(rdata.data)
@@ -316,6 +316,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
                 ds.nan_filter_by_column = cf.get("nan_filter_by_column", False)
+                ds.nan_filter_any_first = cf.get("nan_filter_any_first", False)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 

@@ -193,7 +193,10 @@ class ReaderData:
         return len(self.datetimes)
 
     def remove_nan_coords_and_geoinfos(
-        self, skip_all_valid_filter_copy: bool = False, nan_filter_by_column: bool = False
+        self,
+        skip_all_valid_filter_copy: bool = False,
+        nan_filter_by_column: bool = False,
+        nan_filter_any_first: bool = False,
     ) -> "ReaderData":
         """
         Remove all data points where coords or geoinfos contain NaN
@@ -202,19 +205,23 @@ class ReaderData:
         -------
         self
         """
-        idx_valid = ~np.isnan(self.coords)
-        # filter should be if any (of the two) coords is NaN
-        idx_valid = np.logical_and(idx_valid[:, 0], idx_valid[:, 1])
-
-        # also filter rows where any geoinfo field is NaN
-        if nan_filter_by_column:
-            # the same rows, one geoinfo column at a time: any() over the short rows is slow
-            nan = np.isnan(self.geoinfos)
-            for k in range(nan.shape[1]):
-                idx_valid &= ~nan[:, k]
+        if nan_filter_any_first and not (_has_nan(self.coords) or _has_nan(self.geoinfos)):
+            # no NaN at all: every row is valid, without a NaN mask of each row
+            idx_valid = np.ones(len(self.coords), dtype=bool)
         else:
-            idx_valid_geoinfos = ~np.isnan(self.geoinfos).any(axis=1)
-            idx_valid = np.logical_and(idx_valid, idx_valid_geoinfos)
+            idx_valid = ~np.isnan(self.coords)
+            # filter should be if any (of the two) coords is NaN
+            idx_valid = np.logical_and(idx_valid[:, 0], idx_valid[:, 1])
+
+            # also filter rows where any geoinfo field is NaN
+            if nan_filter_by_column:
+                # the same rows, one geoinfo column at a time: any() over the short rows is slow
+                nan = np.isnan(self.geoinfos)
+                for k in range(nan.shape[1]):
+                    idx_valid &= ~nan[:, k]
+            else:
+                idx_valid_geoinfos = ~np.isnan(self.geoinfos).any(axis=1)
+                idx_valid = np.logical_and(idx_valid, idx_valid_geoinfos)
 
         # apply (datapoints without values have no data rows); when every row is valid, the
         # option keeps views instead of copies. The normalization after it works in place, so
@@ -264,6 +271,11 @@ class ReaderData:
         self.datetimes = self.datetimes[idxs_subset]
 
         return self
+
+
+def _has_nan(a: NDArray) -> bool:
+    """Whether a holds a NaN, in one pass without a mask: numpy's min propagates NaN"""
+    return a.size > 0 and bool(np.isnan(a.min()))
 
 
 def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
@@ -319,6 +331,7 @@ class DataReaderBase(metaclass=ABCMeta):
     # set by the sampler from cf; off for readers built elsewhere
     skip_all_valid_filter_copy = False
     nan_filter_by_column = False
+    nan_filter_any_first = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
