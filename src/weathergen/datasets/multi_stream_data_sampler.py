@@ -169,6 +169,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             name: get_target_coords_dtype(cf, si) for name, si in cf.streams.items()
         }
         self.source_cast_threads = cf.get("source_cast_threads", 0)
+        self.target_nan_first_value = cf.get("target_nan_first_value", False)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
         self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.stream_read_ahead = cf.get("stream_read_ahead", False)
@@ -699,6 +700,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             source_dtype=self.source_dtype,
             target_coords_dtype=self.target_coords_dtypes.get(stream_info["name"]),
             source_cast_threads=self.source_cast_threads,
+            target_nan_first_value=self.target_nan_first_value,
         )
 
         sname = stream_info["name"]

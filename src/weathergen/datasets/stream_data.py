@@ -89,6 +89,7 @@ class StreamData:
         source_dtype: torch.dtype | None = None,
         source_cast_threads: int = 0,
         target_coords_dtype: torch.dtype | None = None,
+        target_nan_first_value: bool = False,
     ) -> None:
         """
         StreamData object
@@ -113,6 +114,9 @@ class StreamData:
         target_coords_dtype : torch.dtype | None
             If given, the target coordinates are converted to it when they are added. None keeps
             them as produced by the tokenizer.
+        target_nan_first_value : bool
+            target_nan answers False from a first value that is not NaN, without concatenating
+            the target tokens (`target_nan_first_value`)
 
         Returns
         -------
@@ -123,6 +127,7 @@ class StreamData:
         self.source_dtype = source_dtype
         self.source_cast_threads = source_cast_threads
         self.target_coords_dtype = target_coords_dtype
+        self.target_nan_first_value = target_nan_first_value
 
         self.input_steps = input_steps
         self.output_steps = output_steps
@@ -487,6 +492,10 @@ class StreamData:
             True if target is empty for stream, else False
         """
 
+        if self.target_nan_first_value and any(
+            t.numel() > 0 and not torch.isnan(t[(0,) * t.dim()]) for t in self.target_tokens
+        ):
+            return torch.tensor(False)
         is_nan = torch.isnan(torch.cat(self.target_tokens))
         return is_nan.all() if len(is_nan) > 0 else False
 

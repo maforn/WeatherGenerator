@@ -178,3 +178,7 @@ stream_read_ahead: True
 # True: only the first window of the next stream is read ahead, the others in place; the worker
 # holds less (one ERA5 target window instead of two) and hides a bit less
 stream_read_ahead_first_window: False
+
+# data loader: the batch's NaN check stops at the first target value that is not NaN, instead
+# of concatenating each stream's target tokens and testing all of them (same answer)
+target_nan_first_value: True
