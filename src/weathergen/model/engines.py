@@ -131,6 +131,9 @@ class EmbeddingEngine(torch.nn.Module):
                     stream_name=stream_name,
                     num_chunks=self.cf.get("embed_num_chunks", 1),
                     checkpoint_chunks=self.cf.get("embed_checkpoint_per_chunk", False),
+                    readout_norm_in_checkpoint=self.cf.get(
+                        "embed_readout_norm_in_checkpoint", False
+                    ),
                 )
             elif si["embed"]["net"] == "linear":
                 self.embeds[stream_name] = StreamEmbedLinear(
