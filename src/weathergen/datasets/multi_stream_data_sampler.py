@@ -125,9 +125,11 @@ def collect_datasources(
         sname = ds.stream_info["name"]
         # get source (of potentially multi-step length)
         if type == "target" and with_values and ds.target_subsample_in_reader:
-            # the reader keeps only the rows the shuffle below would keep, with the same draw
+            # the reader keeps only the rows the shuffle below would keep, with the same draw;
+            # the whole window read ahead is freed right after
             read = None if reads is None else reads.pop((id(ds), type, idx), None)
             rdata = ds.get_target_subset(idx, rng, shuffle, num_subset, read)
+            del read
             shuffle, num_subset = False, -1
         elif reads is not None and (id(ds), type, idx) in reads:
             rdata = reads.pop((id(ds), type, idx)).result()
