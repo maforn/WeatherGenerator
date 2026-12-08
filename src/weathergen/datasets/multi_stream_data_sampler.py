@@ -818,7 +818,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                         args = (idx, ds.stream_info.get("max_num_targets", -1))
                     else:
                         get_reader_data = ds.get_target if with_values else ds.get_target_points
-                    reads[(id(ds), type, idx)] = pool.submit(get_reader_data, *args)
+                    # a window read twice is read ahead once, the second time in place
+                    if (id(ds), type, idx) not in reads:
+                        reads[(id(ds), type, idx)] = pool.submit(get_reader_data, *args)
         return reads
 
     def _streams_reads_ahead(self, base_idx, num_forecast_steps, num_steps_input_max):

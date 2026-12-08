@@ -102,7 +102,9 @@ class _Reader:
         return geoinfos
 
 
-def _sampler(log, read_ahead, output_offset=1, with_targets=True, teacher_time_offset=0):
+def _sampler(
+    log, read_ahead, output_offset=1, with_targets=True, teacher_time_offset=0, time_step=STEP
+):
     files = {"S": [{}, {}], "D": [{}], "F": [{}], "L": [{"subsample": True}, {}]}
     sampler = MultiStreamDataSampler.__new__(MultiStreamDataSampler)
     sampler.streams_datasets = {
@@ -116,7 +118,7 @@ def _sampler(log, read_ahead, output_offset=1, with_targets=True, teacher_time_o
     sampler._stage, sampler.output_offset, sampler.time_step, sampler.step_timedelta = (
         TRAIN,
         output_offset,
-        STEP,
+        time_step,
         STEP,
     )
     sampler.mode_cfg = {"with_targets": with_targets}
@@ -154,11 +156,12 @@ def _calls(log):
 @pytest.mark.parametrize("i_max", [1, 2])
 @pytest.mark.parametrize("num_forecast_steps", [0, 1, 2])
 @pytest.mark.parametrize("output_offset", [0, 1])
-def test_same_windows_and_draws(output_offset, num_forecast_steps, i_max, with_targets):
+@pytest.mark.parametrize("time_step", [STEP, STEP // 2], ids=["6h", "3h_repeats_windows"])
+def test_same_windows_and_draws(time_step, output_offset, num_forecast_steps, i_max, with_targets):
     runs = {}
     for read_ahead in (False, True):
         log, threads = [], threading.active_count()
-        sampler = _sampler(log, read_ahead, output_offset, with_targets)
+        sampler = _sampler(log, read_ahead, output_offset, with_targets, time_step=time_step)
         windows, reads_ahead = _windows(sampler, num_forecast_steps, i_max)
         assert threading.active_count() == threads
         runs[read_ahead] = windows, log, sampler.rng.bit_generator.state, reads_ahead
@@ -171,8 +174,11 @@ def test_same_windows_and_draws(output_offset, num_forecast_steps, i_max, with_t
     # the first stream is read in place, every read done ahead is used
     assert reads_on[0] is None and all(r == {} for r in reads_on[1:])
     assert all(main for *_, main in log)
-    for name, call, _, main in log_on:
-        assert main == (name.startswith("S") or call == "draw")
+    # a window read twice is read ahead once, the second time in place
+    seen = set()
+    for name, call, idx, main in log_on:
+        assert main == (name.startswith("S") or call == "draw" or (name, call, idx) in seen)
+        seen.add((name, call, idx))
 
 
 def test_reads_of_the_next_stream_run_ahead():
