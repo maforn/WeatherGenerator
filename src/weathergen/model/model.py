@@ -1224,10 +1224,19 @@ class Model(torch.nn.Module):
 
             # embed token coords
             tc_embed = self.embed_target_coords[stream_name]
-            tc_tokens = checkpoint(tc_embed, t_coords, use_reentrant=False)
+            # decoder_tc_tokens_in_chunk: each decoder chunk embeds its own coordinates in the
+            # decoder loop, which also runs the NaN check per chunk (linear embedding only: the
+            # dropout of the mlp one would draw its masks in another order)
+            tc_in_chunk = (
+                self.cf.get("decoder_tc_tokens_in_chunk", False)
+                and self.cf.get("decoder_num_chunks", 1) > 1
+                and self.cf.decoder_type != "Linear"
+                and isinstance(tc_embed, NamedLinear)
+            )
+            tc_tokens = None if tc_in_chunk else checkpoint(tc_embed, t_coords, use_reentrant=False)
 
             # skip when coordinate embeddings yields nan (i.e. the coord embedding network diverged)
-            if torch.isnan(tc_tokens).any():
+            if not tc_in_chunk and torch.isnan(tc_tokens).any():
                 logger.warning(
                     (
                         f"Skipping prediction for {stream_name} because",
@@ -1237,7 +1246,7 @@ class Model(torch.nn.Module):
                 pred = torch.tensor([], device=tc_tokens.device)
 
             # skip empty lengths
-            elif tc_tokens.shape[0] == 0:
+            elif not tc_in_chunk and tc_tokens.shape[0] == 0:
                 pred = torch.tensor([], device=tc_tokens.device)
 
             else:
@@ -1259,10 +1268,15 @@ class Model(torch.nn.Module):
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
                 else:
+                    # decoder_pred_head_in_chunk: the head runs on each decoder chunk, so the
+                    # decoder output of all chunks is not concatenated
+                    head_in_chunk = self.cf.get("decoder_pred_head_in_chunk", False)
                     tc_tokens = self._predict_target_tokens_chunked(
                         self.target_token_engines[stream_name],
+                        head=self.pred_heads[stream_name] if head_in_chunk else None,
+                        tc_embed=tc_embed if tc_in_chunk else None,
                         latent=tokens_nbors,
-                        output=tc_tokens,
+                        output=t_coords if tc_in_chunk else tc_tokens,
                         latent_lens=tokens_nbors_lens,
                         output_lens=tcs_lens,
                         coordinates=t_coords,
@@ -1271,7 +1285,14 @@ class Model(torch.nn.Module):
                     )
 
                     # final prediction head to map back to physical space
-                    pred = self.pred_heads[stream_name](tc_tokens)
+                    if tc_tokens is None:
+                        # decoder_tc_tokens_in_chunk: NaN in a chunk's tc_tokens, skip as above
+                        logger.warning(f"Skipping prediction for {stream_name}: NaN in tc_tokens.")
+                        pred = torch.tensor([], device=t_coords.device)
+                    elif head_in_chunk:
+                        pred = tc_tokens
+                    else:
+                        pred = self.pred_heads[stream_name](tc_tokens)
 
             # recover batch dimension (ragged, so as list)
             pred = torch.split(pred, t_coords_lens, dim=1)
@@ -1311,17 +1332,21 @@ class Model(torch.nn.Module):
         coordinates,
         latent_index=None,
         last_call=False,
-    ) -> torch.Tensor:
+        head=None,
+        tc_embed=None,
+    ) -> torch.Tensor | None:
         """Run the target prediction engine over contiguous groups of decoder cells.
 
         With latent_index (rows of latent forming the packed neighbourhoods), the groups slice
-        latent_index and every group gets the whole latent.
+        latent_index and every group gets the whole latent. With head, the head runs on the
+        output of each group and its outputs are returned. With tc_embed, output holds the
+        coordinates that each group embeds itself; None is returned if that yields NaN.
         """
         # only engines that support it get latent_index
         idx_kwarg = {} if latent_index is None else {"latent_index": latent_index}
         num_chunks = self.cf.get("decoder_num_chunks", 1)
         if num_chunks <= 1:
-            return self._run_decoder(
+            out = self._run_decoder(
                 engine,
                 latent=latent,
                 output=output,
@@ -1331,6 +1356,7 @@ class Model(torch.nn.Module):
                 last_call=last_call,
                 **idx_kwarg,
             )
+            return out if head is None else head(out)
 
         # latent_lens / output_lens carry a leading zero; cells are packed in the same order
         num_cells = latent_lens.shape[0] - 1
@@ -1354,6 +1380,10 @@ class Model(torch.nn.Module):
                 chunk_coords = coordinates.new_zeros((1, coordinates.shape[-1]))
                 chunk_output_lens = torch.zeros_like(chunk_output_lens)
                 chunk_output_lens[1] = 1
+            if tc_embed is not None:
+                chunk_output = checkpoint(tc_embed, chunk_output, use_reentrant=False)
+                if torch.isnan(chunk_output).any():
+                    return None
             if latent_index is None:
                 chunk_latent, chunk_idx_kwarg = latent[l0:l1], {}
             else:
@@ -1368,6 +1398,8 @@ class Model(torch.nn.Module):
                 last_call=last_call and i == num_chunks - 1,
                 **chunk_idx_kwarg,
             )
-            outs.append(out[:0] if is_empty else out)
+            out = out[:0] if is_empty else out
+            outs.append(out if head is None else head(out))
 
-        return torch.cat(outs)
+        # the head's outputs are [ensemble, points, channels]
+        return torch.cat(outs, dim=0 if head is None else 1)
