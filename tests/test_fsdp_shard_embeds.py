@@ -24,6 +24,7 @@ autocast casts of the fp32 ones) and the transformer on fp32 weights.
 
 import datetime
 import functools
+import gc
 import os
 
 import torch
@@ -146,6 +147,11 @@ def _run(rank, world_size, store, out, mode, mixed_precision):
         optimizer.zero_grad()
     result = {"losses": losses, "grads": grads, "sharded": sharded, "weights": weights}
     torch.save(result | {"collectives": collectives}, f"{out}_{rank}.pt")
+    # the FSDP state (in reference cycles) holds the process group: free it so that
+    # destroy_process_group() stops the gloo threads, which abort the rank if alive at exit
+    layers.clear()
+    del root, embeds, loss, optimizer
+    gc.collect()
     dist.destroy_process_group()
 
 
