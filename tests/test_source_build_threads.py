@@ -35,6 +35,15 @@ HOUR = np.timedelta64(1, "h")
 TIME_WIN = (T0, T0 + 6 * HOUR)
 
 
+@pytest.fixture(autouse=True)
+def one_torch_thread():
+    """as in the workers: the threaded build runs only with one torch thread"""
+    before = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(before)
+
+
 def _same(a, b):
     """Same dtype, shape and bytes (NaN payloads and signed zeros included)."""
     assert a.dtype == b.dtype and a.shape == b.shape
