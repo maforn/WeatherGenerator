@@ -117,7 +117,7 @@ def shard_stream_embeds(
                 bf16 = MixedPrecisionPolicy(
                     param_dtype=torch.bfloat16,
                     reduce_dtype=torch.float32,
-                    cast_forward_inputs=False,
+                    cast_forward_inputs=False,  # FSDP skips this cast in a checkpoint recompute
                 )
                 fully_shard(embed, offload_policy=offload_policy, mp_policy=bf16)
             else:
