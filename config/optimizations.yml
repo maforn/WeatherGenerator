@@ -130,6 +130,11 @@ hpy_ang2pix_threads: 4
 # whole cells after a radix sort by cell; same order
 hpy_sort_threads: 4
 
+# data loader: with hpy_sort_key and as many hpy_ang2pix_threads as hpy_sort_threads, those
+# threads compute the cell ids and group the points by cell chunk by chunk, then sort each range
+# of cells; same order
+hpy_sort_chunks: True
+
 # data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
 # the only field the tokenization reads, and with one time step no mask at all; same tokens
 tokenize_spacetime_coords_only: True
