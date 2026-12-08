@@ -79,8 +79,9 @@ obs_read_window_rows: True
 obs_columns_take: True
 
 # data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
-# one thread)
-loader_worker_num_threads: 4
+# one thread); 0 here: it hangs forked workers (training), and the threaded loader options need
+# one torch thread
+loader_worker_num_threads: 0
 
 # data loader: normalize the geoinfos of all channels at once, in place, when they and their
 # statistics have the same dtype (same values as the loop over channels)
