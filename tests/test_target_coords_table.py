@@ -193,10 +193,12 @@ def test_falls_back_to_the_computation(tokenizers, change):
     _same(expected, got)
 
 
-def _reader(cls, num_geo):
+def _reader(cls, num_geo, has_data=True, step=97):
     reader = cls.__new__(cls)
-    reader._latlon = _grid()[::97]
-    reader.geoinfo_idx = list(range(num_geo))
+    reader.len = int(has_data)
+    if has_data:  # a file without data in the stage has no grid (init_empty)
+        reader._latlon = _grid()[::step]
+        reader.geoinfo_idx = list(range(num_geo))
     return reader
 
 
@@ -213,9 +215,31 @@ def test_sampler_builds_tables_for_anemoi_targets_only():
         "ERA5_in": _Stream({"forcing": True, **targets}, [_reader(DataReaderAnemoi, 2)]),
         "no_targets": _Stream({"train_target_channels": []}, [_reader(DataReaderAnemoi, 2)]),
         "SYNOP": _Stream(targets, [_reader(DataReaderObs, 2)]),
+        "ERA5_first_file_empty": _Stream(
+            targets,
+            [
+                _reader(DataReaderAnemoi, 3, False),
+                _reader(DataReaderAnemoi, 3),
+                _reader(DataReaderAnemoi, 3, step=89),
+            ],
+        ),
+        "ERA5_no_data": _Stream(targets, [_reader(DataReaderAnemoi, 3, False)]),
     }
     sampler._add_target_coords_tables()
-    assert built == [("ERA5", len(_grid()[::97]), 4)]
+    num = len(_grid()[::97])
+    assert built == [("ERA5", num, 4), ("ERA5_first_file_empty", num, 3)]
+
+
+def test_grid_points_with_nan_are_left_out(tokenizers):
+    _, on, grid = tokenizers
+    grid = grid[::97].copy()
+    grid[7] = np.nan
+    tok = copy.copy(on)
+    tok.target_coords_tables = {}
+    tok.add_target_coords_table("ERA5", grid, NUM_GEO)
+    assert len(tok.target_coords_tables["ERA5"][0]) == len(grid) - 1
+    expected, got = _both(tok, *_packed(grid, np.delete(np.arange(len(grid)), 7)))
+    _same(expected, got)
 
 
 def test_option_is_off_by_default():
