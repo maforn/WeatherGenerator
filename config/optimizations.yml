@@ -130,3 +130,9 @@ target_coords_no_copy: True
 # gradients, same results
 # requires: fsdp_shard_embeds, with_mixed_precision and mixed_precision_dtype bf16
 fsdp_shard_embeds_bf16: True
+
+# reshard each stream embedding and reduce-scatter its gradients right after its own backward,
+# not in FSDP's callback at the end of the backward (the embedding inputs do not require grad):
+# its gathered weights and full gradients are freed earlier, same gradients
+# requires: fsdp_shard_embeds
+fsdp_shard_embeds_early_reduce: True

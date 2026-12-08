@@ -29,6 +29,9 @@ import os
 import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import OffloadPolicy, fully_shard, register_fsdp_forward_method
+from torch.distributed.fsdp._fully_shard import _fsdp_param_group
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
 from torch.distributed.tensor import DTensor
 from torch.utils.checkpoint import checkpoint
 
@@ -38,6 +41,7 @@ from weathergen.model.model_interface import shard_stream_embeds
 
 PATCHES = ((6, 5, 3), (2, 2, 2))  # (transformer, linear, linear run twice) patches per rank
 SHAPES = ((4, 5), (3, 4), (2, 3))  # patch shapes, the same order
+STEPS_PATCHES = ((6, 5, 3), (1, 2, 2))  # rank 1: one geo patch, obs as a spoofed source
 
 
 def _attention(qs, ks, vs, softcap=0.0, dropout_p=0.0):
@@ -211,3 +215,133 @@ def test_fsdp_shard_embeds_bf16(tmp_path, monkeypatch):
             assert name == name_bf16
             assert weight_bf16.dtype == dtype, name
             assert torch.equal(weight_bf16, weight.to(dtype)), name
+
+
+class Partial(torch.nn.Module):
+    # an embedding with a parameter that it uses only on some steps
+    def __init__(self):
+        super().__init__()
+        self.layer = torch.nn.Linear(12, 16)
+        self.offset = torch.nn.Parameter(torch.zeros(16))
+        self.use_offset = True
+
+    def forward(self, x):
+        x = self.layer(x.flatten(-2, -1)).unsqueeze(0)
+        return x + self.offset if self.use_offset else x
+
+
+class RootWithPartial(Root):
+    def __init__(self):
+        super().__init__()
+        self.embed_engine.embeds["partial"] = Partial()
+
+    def _embed(self, x_geo, x_obs, x_twice):
+        tokens = super()._embed(x_geo, x_obs, x_twice)
+        # last, so its backward runs first: its offset gets its gradient before the recompute
+        partial = self.embed_engine.embeds["partial"](x_obs).flatten(0, 1)
+        return torch.cat([tokens, partial])
+
+
+def _log_fsdp(log):
+    """Log FSDP's all-gathers and reduce-scatters (by their first parameter), the pre- and
+    post-backward of the units and the final callback."""
+
+    def wrap(owner, name, label):
+        original = getattr(owner, name)
+
+        def wrapped(first, *args, **kwargs):
+            log.append((name, label(first)))
+            return original(first, *args, **kwargs)
+
+        setattr(owner, name, wrapped)
+
+    wrap(_fsdp_param_group, "foreach_all_gather", lambda fsdp_params: fsdp_params[0]._param_fqn)
+    wrap(_fsdp_param_group, "foreach_reduce", lambda fsdp_params: fsdp_params[0]._param_fqn)
+    wrap(FSDPParamGroup, "pre_backward", lambda group: group._module_fqn)
+    wrap(FSDPParamGroup, "post_backward", lambda group: group._module_fqn)
+    wrap(FSDPState, "_root_post_backward_final_callback", lambda state: "")
+
+
+def _run_steps(rank, store, out, early_reduce):
+    os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store}",
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=60),
+    )
+    attention.flash_attn_func = _attention
+    log = []
+    _log_fsdp(log)
+    torch.manual_seed(0)
+    root = RootWithPartial()
+    shard_stream_embeds(root.embed_engine, OffloadPolicy(), early_reduce=early_reduce)
+    fully_shard(root)
+    for embed in root.embed_engine.embeds.values():  # as init_model_and_shard
+        for method in ("forward_channels", "forward_columns"):
+            if hasattr(embed, method):
+                register_fsdp_forward_method(embed, method)
+    optimizer = torch.optim.SGD(root.parameters(), lr=0.1)
+
+    torch.manual_seed(1 + rank)
+    steps = []
+    for step in range(2):
+        log.clear()
+        root.embed_engine.embeds["partial"].use_offset = step == 1
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            xs = [
+                torch.randn(n, *shape) for n, shape in zip(STEPS_PATCHES[rank], SHAPES, strict=True)
+            ]
+            loss = root(*xs)
+        loss.backward()
+        grads = {n: p.grad.full_tensor() for n, p in root.named_parameters() if p.grad is not None}
+        steps.append({"loss": loss.detach(), "grads": grads, "log": list(log)})
+        optimizer.step()
+        optimizer.zero_grad()
+    weights = {n: p.full_tensor() for n, p in root.named_parameters()}
+    torch.save({"steps": steps, "weights": weights}, f"{out}_{rank}.pt")
+    dist.destroy_process_group()
+
+
+def _spawn_steps(tmp_path, early_reduce):
+    out = tmp_path / f"steps_{early_reduce}"
+    args = (tmp_path / f"store_steps_{early_reduce}", out, early_reduce)
+    torch.multiprocessing.spawn(_run_steps, args=args, nprocs=2, join=True)
+    return [torch.load(f"{out}_{rank}.pt") for rank in range(2)]
+
+
+def test_fsdp_shard_embeds_early_reduce(tmp_path, monkeypatch):
+    """`fsdp_shard_embeds_early_reduce`: two steps under CPU autocast with an SGD step between,
+    on ranks with different numbers of patches (rank 1: one geo patch, so no chunks, and two obs
+    patches as a spoofed source). Losses, gradients and weights must be the same bytes as
+    without the option, and both ranks must make the same FSDP calls in the same order. Each
+    embedding must be resharded and reduced once per step, in the backward before the final
+    callback. Only partial on step 0 is left to the final callback: its offset gets no
+    gradient there."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    late, early = _spawn_steps(tmp_path, False), _spawn_steps(tmp_path, True)
+
+    for run in (late, early):
+        assert [s["log"] for s in run[0]["steps"]] == [s["log"] for s in run[1]["steps"]]
+    for rank in range(2):
+        for a, b in zip(late[rank]["steps"], early[rank]["steps"], strict=True):
+            assert torch.equal(a["loss"], b["loss"])
+            assert a["grads"].keys() == b["grads"].keys()
+            for name, grad in a["grads"].items():
+                assert torch.equal(grad, b["grads"][name]), name
+        for name, weight in late[rank]["weights"].items():
+            assert torch.equal(weight, early[rank]["weights"][name]), name
+
+    embeds = "embed_engine.embeds."
+    callback = ("_root_post_backward_final_callback", "")
+    for step, s in enumerate(early[0]["steps"]):
+        log = s["log"]
+        for unit in ("geo", "obs", "twice", "partial"):
+            calls = [i for i, event in enumerate(log) if event == ("post_backward", embeds + unit)]
+            assert len(calls) == 1 and log[calls[0] + 1][0] == "foreach_reduce", (step, unit)
+            in_backward = unit != "partial" or step == 1
+            assert (calls[0] < log.index(callback)) == in_backward, (step, unit)
+        # obs runs its backward before geo: it is resharded before the backward of geo starts
+        obs_done = log.index(("post_backward", embeds + "obs"))
+        assert obs_done < log.index(("pre_backward", embeds + "geo"))
