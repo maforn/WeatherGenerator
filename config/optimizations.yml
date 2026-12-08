@@ -166,3 +166,7 @@ hpy_sort_chunks: True
 # data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
 # the only field the tokenization reads, and with one time step no mask at all; same tokens
 tokenize_spacetime_coords_only: True
+
+# data loader: the reads of the next stream run on a thread while a stream is read, tokenized and
+# built; the same windows, reads and random draws in the same order (teacher windows read in place)
+stream_read_ahead: True
