@@ -66,7 +66,38 @@ def _has_trainable_params(module: torch.nn.Module) -> bool:
     return any(p.requires_grad for p in module.parameters())
 
 
-def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy) -> None:
+def reduce_after_own_backward(embed: torch.nn.Module) -> None:
+    """fsdp_shard_embeds_early_reduce: FSDP reshards a unit and reduce-scatters its gradients
+    once the gradient of its inputs is computed, or else in the root's final callback. The
+    inputs of an embedding do not require grad, so its gathered weights and gradients would
+    stay until the end of the backward. Do it as soon as all its parameters have their gradient
+    (the final callback skips the unit then). In a step where a parameter gets no gradient the
+    final callback does it as before; as it is a collective, a parameter must get a gradient on
+    every rank or on none."""
+    group = embed._get_fsdp_state()._fsdp_param_group
+    params = []
+    num_grads = 0
+
+    def count_grad(_):
+        nonlocal num_grads
+        num_grads += 1
+        if num_grads == len(params):
+            group.post_backward()
+
+    def restart_count(module, args):
+        nonlocal num_grads
+        if not params:  # first forward: FSDP has made the gathered parameters
+            gathered = (fsdp_param.unsharded_param for fsdp_param in group.fsdp_params)
+            params.extend(p for p in gathered if p.requires_grad)
+            for param in params:
+                param.register_post_accumulate_grad_hook(count_grad)
+        if torch._C._current_graph_task_id() == -1:  # not a recompute in the backward
+            num_grads = 0
+
+    embed.register_forward_pre_hook(restart_count)
+
+
+def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy, early_reduce=False) -> None:
     """fsdp_shard_embeds: each stream embedding as its own FSDP unit, in fp32 as in the root
     group. The root keeps its gathered weights from the forward to the end of the backward; a
     unit frees them after its forward and gathers them again for its backward. Every rank must
@@ -74,6 +105,8 @@ def shard_stream_embeds(embed_engine: torch.nn.Module, offload_policy) -> None:
     for embed in embed_engine.embeds.values():
         if _has_trainable_params(embed):
             fully_shard(embed, offload_policy=offload_policy)
+            if early_reduce:
+                reduce_after_own_backward(embed)
 
 
 def init_model_and_shard(
@@ -206,7 +239,8 @@ def init_model_and_shard(
                 fully_shard(module, **full_precision_fsdp_kwargs)
 
         if cf.get("fsdp_shard_embeds", False):
-            shard_stream_embeds(model.encoder.embed_engine, offload_policy)
+            early_reduce = cf.get("fsdp_shard_embeds_early_reduce", False)
+            shard_stream_embeds(model.encoder.embed_engine, offload_policy, early_reduce)
 
     if with_ddp and with_fsdp:
         fully_shard(model, offload_policy=offload_policy)

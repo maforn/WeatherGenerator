@@ -93,3 +93,9 @@ release_yielded_batch: True
 # embedding instead of staying on every GPU until the end of the backward (root FSDP group)
 # requires: FSDP (with_ddp and with_fsdp, several GPUs)
 fsdp_shard_embeds: True
+
+# reshard each stream embedding and reduce-scatter its gradients right after its own backward,
+# not in FSDP's callback at the end of the backward (the embedding inputs do not require grad):
+# its gathered weights and full gradients are freed earlier, same gradients
+# requires: fsdp_shard_embeds
+fsdp_shard_embeds_early_reduce: True
