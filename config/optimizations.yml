@@ -32,6 +32,11 @@ source_tokens_on_cpu: True
 # the whole local assimilation (one more local forward)
 ae_local_checkpoint_outer: True
 
+# local-to-global adapter: pass the local tokens (keys/values) to checkpoint positionally, so
+# the checkpoint of the whole local assimilation frees them after the forward instead of
+# keeping them until the backward (same math)
+ae_adapter_kv_positional: True
+
 # run the stream-embedding layers over this many chunks of patches (bounds the backward burst;
 # 4 measured on the lowres operan config)
 embed_num_chunks: 4

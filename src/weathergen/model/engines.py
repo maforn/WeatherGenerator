@@ -408,16 +408,34 @@ class Local2GlobalAssimilationEngine(torch.nn.Module):
             )
 
     def forward(self, tokens_c, tokens_global_c, q_cells_lens_c, cell_lens_c):
+        kv_positional = self.cf.get("ae_adapter_kv_positional", False)
         for block in self.ae_adapter:
-            tokens_global_c = checkpoint(
-                block,
-                tokens_global_c,
-                x_kv=tokens_c,
-                x_q_lens=q_cells_lens_c,
-                x_kv_lens=cell_lens_c,
-                use_reentrant=False,
-            )
+            if kv_positional:
+                # checkpoint keeps keyword tensors alive until the backward; positional ones are
+                # dropped by the checkpoint around the local assimilation
+                tokens_global_c = checkpoint(
+                    self._run_block,
+                    block,
+                    tokens_global_c,
+                    tokens_c,
+                    q_cells_lens_c,
+                    cell_lens_c,
+                    use_reentrant=False,
+                )
+            else:
+                tokens_global_c = checkpoint(
+                    block,
+                    tokens_global_c,
+                    x_kv=tokens_c,
+                    x_q_lens=q_cells_lens_c,
+                    x_kv_lens=cell_lens_c,
+                    use_reentrant=False,
+                )
         return tokens_global_c
+
+    @staticmethod
+    def _run_block(block, x, x_kv, x_q_lens, x_kv_lens):
+        return block(x, x_kv=x_kv, x_q_lens=x_q_lens, x_kv_lens=x_kv_lens)
 
 
 class Local2GlobalSumEngine(torch.nn.Module):
