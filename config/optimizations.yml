@@ -51,6 +51,11 @@ decoder_num_chunks: 2
 # decoder output of all chunks (a float32 cat) nor its gradient is built
 decoder_pred_head_in_chunk: True
 
+# with decoder_num_chunks > 1: each decoder chunk embeds its own target coordinates, so the
+# coordinate tokens of all chunks and their gradient are not built
+# requires: embed_target_coords net "linear" (as in all stream configs); no effect otherwise
+decoder_tc_tokens_in_chunk: True
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
