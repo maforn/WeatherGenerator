@@ -121,6 +121,7 @@ def test_stream_data_converts_the_added_coordinates(dtype):
 def test_sampler_gives_each_stream_its_dtype(monkeypatch):
     sampler = MultiStreamDataSampler.__new__(MultiStreamDataSampler)
     sampler.source_dtype, sampler.num_healpix_cells, sampler.output_offset = None, N_CELLS, 0
+    sampler.source_cast_threads = 0
     sampler.target_coords_dtypes = {"ERA5": torch.bfloat16, "SYNOP": None}
     for name in ("_build_stream_data_input", "_build_stream_data_output"):
         monkeypatch.setattr(MultiStreamDataSampler, name, lambda self, modes, sd, *args: sd)
