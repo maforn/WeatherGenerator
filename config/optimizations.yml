@@ -132,6 +132,10 @@ target_coords_table: True
 # with loader_worker_num_threads the build stays serial)
 source_build_threads: 4
 
+# data loader: the NaN filter of the readers' rows checks the geoinfos one column at a time
+# instead of with any() over each short row (the same rows)
+nan_filter_by_column: True
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)
