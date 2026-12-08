@@ -53,7 +53,7 @@ INFOS = {
 class _Reader:
     """Logs its calls (reader, call, window, on the main thread) and returns small windows"""
 
-    skip_all_valid_filter_copy = nan_filter_by_column = False
+    skip_all_valid_filter_copy = nan_filter_by_column = nan_filter_any_first = False
     fail_at = started = None
 
     def __init__(self, name, info, log, subsample=False):

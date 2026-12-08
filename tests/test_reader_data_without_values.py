@@ -132,6 +132,7 @@ class _Stream:
     skip_all_valid_filter_copy = False
     target_subsample_in_reader = False
     nan_filter_by_column = False
+    nan_filter_any_first = False
 
     def __init__(self):
         self.stream_info = {"name": "ERA5"}
