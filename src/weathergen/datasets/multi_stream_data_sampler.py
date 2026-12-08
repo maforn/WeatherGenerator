@@ -98,7 +98,8 @@ def collect_datasources(
         # get source (of potentially multi-step length)
         if type == "target" and with_values and ds.target_subsample_in_reader:
             # the reader keeps only the rows the shuffle below would keep, with the same draw
-            rdata = ds.get_target_subset(idx, rng, shuffle, num_subset)
+            read = None if reads is None else reads.pop((id(ds), type, idx), None)
+            rdata = ds.get_target_subset(idx, rng, shuffle, num_subset, read)
             shuffle, num_subset = False, -1
         elif reads is not None and (id(ds), type, idx) in reads:
             rdata = reads.pop((id(ds), type, idx)).result()
@@ -735,8 +736,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
     def _submit_reads(self, pool, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
         """The reads of _get_data_windows for stream_ds, submitted to pool in the same order, by
-        (id(reader), type, idx). get_source, get_target and get_target_points draw no random
-        numbers; the reads of target_subsample_in_reader do, so they are left out."""
+        (id(reader), type, idx). They draw no random numbers: get_source, get_target,
+        get_target_points, and for target_subsample_in_reader the reading of get_target_subset
+        (read_target_subset), whose draw stays in place."""
         source_idxs, target_idxs = self._data_window_idxs(
             base_idx, num_forecast_steps, num_steps_input_max, stream_ds
         )
@@ -745,13 +747,15 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         for type, idxs in (("source", source_idxs), ("target", target_idxs)):
             for idx in idxs:
                 for ds in stream_ds:
+                    args = (idx,)
                     if type == "source":
                         get_reader_data = ds.get_source
                     elif with_values and ds.target_subsample_in_reader:
-                        continue
+                        get_reader_data = ds.read_target_subset
+                        args = (idx, ds.stream_info.get("max_num_targets", -1))
                     else:
                         get_reader_data = ds.get_target if with_values else ds.get_target_points
-                    reads[(id(ds), type, idx)] = pool.submit(get_reader_data, idx)
+                    reads[(id(ds), type, idx)] = pool.submit(get_reader_data, *args)
         return reads
 
     def _streams_reads_ahead(self, base_idx, num_forecast_steps, num_steps_input_max):

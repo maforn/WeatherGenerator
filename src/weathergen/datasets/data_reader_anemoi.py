@@ -232,22 +232,39 @@ class DataReaderAnemoi(DataReaderTimestep):
     def length(self) -> int:
         return self.len
 
-    @override
-    def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
-        # the default for subclasses that read differently and for subsets that keep every row
-        # (copying all of them here is slower than the default read)
-        if (
-            type(self)._get is not DataReaderAnemoi._get
-            or type(self).get_target is not DataReaderBase.get_target
-            or self.ds is None
-            or not 0 <= num_subset < len(self._get_dataset_idxs(idx)[0]) * len(self._latlon)
-        ):
-            return super().get_target_subset(idx, rng, shuffle, num_subset)
-        with io_timer(self.stream_info["name"], "reader get_target"):
-            return self._get(idx, self.target_idx, subset=(rng, shuffle, num_subset))
+    def _subset_while_reading(self, idx: TIndex, num_subset: int) -> bool:
+        # not for subclasses that read differently, nor for subsets that keep every row (copying
+        # all of them here is slower than the default read)
+        return (
+            type(self)._get is DataReaderAnemoi._get
+            and type(self).get_target is DataReaderBase.get_target
+            and self.ds is not None
+            and 0 <= num_subset < len(self._get_dataset_idxs(idx)[0]) * len(self._latlon)
+        )
 
     @override
-    def _get(self, idx: TIndex, channels_idx: list[int], subset=None) -> ReaderData:
+    def get_target_subset(
+        self, idx: TIndex, rng, shuffle: bool, num_subset: int, read=None
+    ) -> ReaderData:
+        if not self._subset_while_reading(idx, num_subset):
+            return super().get_target_subset(idx, rng, shuffle, num_subset, read)
+        with io_timer(self.stream_info["name"], "reader get_target"):
+            return self._get(idx, self.target_idx, subset=(rng, shuffle, num_subset), read=read)
+
+    @override
+    def read_target_subset(self, idx: TIndex, num_subset: int):
+        if not self._subset_while_reading(idx, num_subset):
+            return super().read_target_subset(idx, num_subset)
+        t_idxs = self._get_dataset_idxs(idx)[0]
+        return self._read_window(t_idxs[0], t_idxs[-1] + 1)
+
+    def _read_window(self, didx_start, didx_end) -> NDArray[np.float32]:
+        # (time, var, ensemble, grid) → (time, var, grid). Already float32 on disk.
+        with io_timer(self.stream_info["name"], "anemoi _get : read data"):
+            return np.asarray(self.ds[didx_start:didx_end][:, :, 0], dtype=np.float32)
+
+    @override
+    def _get(self, idx: TIndex, channels_idx: list[int], subset=None, read=None) -> ReaderData:
         """
         Get data for window (for either source or target, through public interface)
 
@@ -259,6 +276,7 @@ class DataReaderAnemoi(DataReaderTimestep):
             Selection of channels
         subset : (rng, shuffle, num_subset) of ReaderData.shuffle
             Keep only the rows it keeps, with the same draw, before the copies (get_target_subset)
+        read : future of _read_window, run ahead (read_target_subset)
 
         Returns
         -------
@@ -283,9 +301,7 @@ class DataReaderAnemoi(DataReaderTimestep):
         # sampling is required here
         sname = self.stream_info["name"]
         try:
-            # (time, var, ensemble, grid) → (time, var, grid). Already float32 on disk.
-            with io_timer(sname, "anemoi _get : read data"):
-                cube = np.asarray(self.ds[didx_start:didx_end][:, :, 0], dtype=np.float32)
+            cube = self._read_window(didx_start, didx_end) if read is None else read.result()
         except MissingDateError as e:
             _logger.debug(f"Date not present in anemoi dataset: {str(e)}. Skipping.")
             return ReaderData.empty(
