@@ -177,12 +177,61 @@ def _ang2pix_threads(nside, thetas, phis, num_threads):
         return np.concatenate(list(parts))
 
 
+CHUNK_POINTS = 2**19
+
+
+def _hpy_cell_splits_chunks(coords, hl, num_threads):
+    """``hpy_cell_splits`` with ``sort_key`` on ``num_threads`` threads, for float32 coords and
+    cells below 2**16 (hl <= 6). Each task takes one chunk of the points: theta and phi, the cell
+    ids (both per point, so the same as for all points at once), a stable radix sort by cell
+    (small sorts are much faster than one big one) and the keys of _lexsort_cell_theta in that
+    order. Then each task sorts the keys of one range of whole cells, taken from every chunk in
+    chunk order, so points with equal keys stay in input order: the order is the same."""
+    num_cells = 12 * 4**hl
+    # the same number of chunks per thread, of at least CHUNK_POINTS points if there are more
+    num_chunks = num_threads * max(1, len(coords) // (num_threads * CHUNK_POINTS))
+    bounds = np.linspace(0, len(coords), num_chunks + 1).astype(int)
+
+    def group(a, b):
+        thetas, phis = theta_phi_to_standard_coords(coords[a:b])
+        cells = ang2pix(2**hl, thetas, phis, nest=True)
+        by_cell = np.argsort(cells.astype(np.uint16), kind="stable")
+        counts = np.bincount(cells, minlength=num_cells)
+        bits = (thetas.numpy() + np.float32(0)).view(np.uint32)
+        bits = np.where(bits >> 31, ~bits, bits | np.uint32(0x80000000))
+        cell_keys = np.arange(num_cells, dtype=np.uint64) << np.uint64(32)
+        return by_cell + a, counts, np.repeat(cell_keys, counts) | bits[by_cell]
+
+    with ThreadPoolExecutor(num_threads) as pool:
+        chunks = list(pool.map(group, bounds[:-1], bounds[1:]))
+        counts = sum(c for _, c, _ in chunks)
+        starts = np.concatenate(([0], np.cumsum(counts)))
+        chunk_starts = [np.concatenate(([0], np.cumsum(c))) for _, c, _ in chunks]
+        idxs_ord = np.empty(len(coords), dtype=np.int64)
+
+        def merge(c0, c1):
+            # the points of cells c0 to c1 - 1 of every chunk, in chunk order
+            spans = [(s[c0], s[c1]) for s in chunk_starts]
+            idxs = np.concatenate([c[0][a:b] for c, (a, b) in zip(chunks, spans, strict=True)])
+            keys = np.concatenate([c[2][a:b] for c, (a, b) in zip(chunks, spans, strict=True)])
+            # mode="clip" writes into out directly (mode="raise" buffers it); the indices are valid
+            out = idxs_ord[starts[c0] : starts[c1]]
+            np.take(idxs, np.argsort(keys, kind="stable"), out=out, mode="clip")
+
+        # ranges of whole cells, cut at the cells holding the 1/n, 2/n, ... quantiles of the points
+        cuts = np.searchsorted(starts, np.arange(1, num_chunks) * starts[-1] // num_chunks, "right")
+        cell_bounds = [0, *(cuts - 1).tolist(), num_cells]
+        list(pool.map(merge, cell_bounds[:-1], cell_bounds[1:]))
+    return idxs_ord, counts
+
+
 def hpy_cell_splits(
     coords: torch.tensor,
     hl: int,
     sort_key: bool = False,
     ang2pix_threads: int = 0,
     sort_threads: int = 0,
+    sort_chunks: bool = False,
 ):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
@@ -192,7 +241,9 @@ def hpy_cell_splits(
     last key as the primary one. ``sort_key`` gives the same order with one sort of one key
     (_lexsort_cell_theta), about twice as fast. With ``ang2pix_threads`` > 1 the cell ids are
     computed on that many threads (_ang2pix_threads). With ``sort_key`` and ``sort_threads`` > 1
-    the key sort runs on that many threads (_lexsort_cell_theta_threads).
+    the key sort runs on that many threads (_lexsort_cell_theta_threads). With ``sort_chunks`` too
+    and as many ``ang2pix_threads``, the threads compute the cell ids and sort chunk by chunk
+    (_hpy_cell_splits_chunks).
 
     Returns
       idxs_ord : indices into thetas,phis,posr3, grouped by ascending healpix cell and
@@ -200,6 +251,18 @@ def hpy_cell_splits(
       counts : number of points in each of the 12 * 4**hl cells, so that
         np.split(idxs_ord, np.cumsum(counts)) recovers the per cell indices
     """
+    if (
+        sort_chunks
+        and sort_key
+        and sort_threads > 1
+        and ang2pix_threads == sort_threads
+        and 12 * 4**hl <= 2**16
+        and isinstance(coords, torch.Tensor)
+        and coords.dtype == torch.float32
+        and len(coords) > 0
+    ):
+        return _hpy_cell_splits_chunks(coords, hl, sort_threads)
+
     thetas, phis = theta_phi_to_standard_coords(coords)
     if ang2pix_threads > 1:
         hpy_idxs = _ang2pix_threads(2**hl, thetas, phis, ang2pix_threads)
@@ -228,6 +291,7 @@ def hpy_splits(
     sort_key: bool = False,
     ang2pix_threads: int = 0,
     sort_threads: int = 0,
+    sort_chunks: bool = False,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -247,7 +311,9 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, sort_key, ang2pix_threads, sort_threads)
+    idxs_ord_flat, counts = hpy_cell_splits(
+        coords, hl, sort_key, ang2pix_threads, sort_threads, sort_chunks
+    )
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -303,6 +369,7 @@ def tokenize_space(
     sort_key=False,
     ang2pix_threads=0,
     sort_threads=0,
+    sort_chunks=False,
 ):
     """Process one window into tokens"""
 
@@ -316,6 +383,7 @@ def tokenize_space(
         sort_key,
         ang2pix_threads,
         sort_threads,
+        sort_chunks,
     )
 
     return idxs_ord, idxs_ord_lens
@@ -330,6 +398,7 @@ def tokenize_spacetime(
     ang2pix_threads=0,
     sort_threads=0,
     coords_only=False,
+    sort_chunks=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately. With ``coords_only`` each time step keeps only its coordinates, the only field
@@ -363,6 +432,7 @@ def tokenize_spacetime(
             sort_key,
             ang2pix_threads,
             sort_threads,
+            sort_chunks,
         )
 
         # collect data for all time steps
