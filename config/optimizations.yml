@@ -24,6 +24,10 @@ decoder_gather_after_kv_projection: True
 # the GPU
 source_tokens_in_mixed_precision: True
 
+# data loader: convert the source tokens to that dtype on this many threads in each worker, each
+# on a range of the tokens; same values
+source_cast_threads: 4
+
 # keep the source tokens in pinned CPU memory; the embedding copies them to the GPU when it
 # runs (also in the recompute), so no GPU copy of the input batch is kept through the step
 source_tokens_on_cpu: True
