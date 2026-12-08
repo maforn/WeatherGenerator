@@ -7,7 +7,9 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import contextlib
 import dataclasses
+import gc
 import logging
 import pathlib
 from collections.abc import Sequence
@@ -70,6 +72,21 @@ def set_loader_worker_threads(num_threads: int) -> None:
     one); 0, or outside a worker, changes nothing (loader_worker_num_threads)"""
     if num_threads > 0 and torch.utils.data.get_worker_info() is not None:
         torch.set_num_threads(num_threads)
+
+
+@contextlib.contextmanager
+def gc_paused(pause: bool):
+    """With pause, the cyclic garbage collector is off inside the block, and on again after it if it
+    was on before (get_batch_gc_pause: a batch's many small objects set off hundreds of
+    collections, while reference counting frees them anyway)"""
+    paused = pause and gc.isenabled()
+    if paused:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if paused:
+            gc.enable()
 
 
 def get_target_coords_dtype(cf: Config, stream_info: dict) -> torch.dtype | None:
@@ -171,6 +188,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.source_cast_threads = cf.get("source_cast_threads", 0)
         self.target_nan_first_value = cf.get("target_nan_first_value", False)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
+        self.get_batch_gc_pause = cf.get("get_batch_gc_pause", False)
         self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.stream_read_ahead = cf.get("stream_read_ahead", False)
         self.stream_read_ahead_first_window = cf.get("stream_read_ahead_first_window", False)
@@ -1114,7 +1132,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 idx: TIndex = perms[idx_raw % perms.shape[0]]
                 idx_raw += 1
 
-                with io_timer("batch", "get batch"):
+                with io_timer("batch", "get batch"), gc_paused(self.get_batch_gc_pause):
                     batch = self._get_batch(idx, num_forecast_steps)
 
                 # ensure the batch is valid, i.e. not completely empty and no NaN values
