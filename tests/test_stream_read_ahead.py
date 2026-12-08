@@ -19,6 +19,7 @@ reader's subset read ahead gives the same arrays and draws, also for a missing d
 """
 
 import threading
+import weakref
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -243,3 +244,30 @@ def test_anemoi_subset_read_ahead(stream, missing, cls):
     for name in ("coords", "geoinfos", "data", "datetimes"):
         l3._same(getattr(off, name), getattr(on, name))
     assert state_on == state_off
+
+
+class _WeakWindow(DataReaderAnemoi):
+    """remembers its window weakly, and whether it is still alive at the normalization"""
+
+    def _read_window(self, didx_start, didx_end):
+        window = super()._read_window(didx_start, didx_end)
+        self.window = weakref.ref(window)
+        return window
+
+    def normalize_target_channels(self, data):
+        self.window_alive = self.window() is not None
+        return super().normalize_target_channels(data)
+
+
+@pytest.mark.parametrize("ahead", [False, True], ids=["in_place", "ahead"])
+def test_the_window_is_freed_before_the_normalization(ahead):
+    reader = l3._reader(l3._cube(), L3_STREAMS["subset"], _WeakWindow, flag=True)
+    reads = None
+    with ThreadPoolExecutor(1) as pool:
+        if ahead:
+            key = (id(reader), "target", 0)
+            reads = {key: pool.submit(reader.read_target_subset, 0, 4_000)}
+            # the pool has let go of the read
+            reads[key].result(), pool.submit(int).result()
+        collect_datasources([reader], 0, "target", np.random.default_rng(42), reads=reads)
+    assert reader.window_alive is False
