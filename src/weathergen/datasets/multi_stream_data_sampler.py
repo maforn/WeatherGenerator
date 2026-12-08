@@ -172,6 +172,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
         self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.stream_read_ahead = cf.get("stream_read_ahead", False)
+        self.stream_read_ahead_first_window = cf.get("stream_read_ahead_first_window", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -803,10 +804,16 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """The reads of _get_data_windows for stream_ds, submitted to pool in the same order, by
         (id(reader), type, idx). They draw no random numbers: get_source, get_target,
         get_target_points, and for target_subsample_in_reader the reading of get_target_subset
-        (read_target_subset), whose draw stays in place."""
+        (read_target_subset), whose draw stays in place. With stream_read_ahead_first_window only
+        the first window, for less memory; the others are read in place."""
         source_idxs, target_idxs = self._data_window_idxs(
             base_idx, num_forecast_steps, num_steps_input_max, stream_ds
         )
+        if self.stream_read_ahead_first_window:
+            # a prefix of each reader's reads, so their order stays
+            source_idxs, target_idxs = (
+                (source_idxs[:1], []) if source_idxs else ([], target_idxs[:1])
+            )
         with_values = self.mode_cfg.get("with_targets", True)
         reads = {}
         for type, idxs in (("source", source_idxs), ("target", target_idxs)):

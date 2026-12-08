@@ -171,3 +171,6 @@ tokenize_spacetime_coords_only: True
 # data loader: the reads of the next stream run on a thread while a stream is read, tokenized and
 # built; the same windows, reads and random draws in the same order (teacher windows read in place)
 stream_read_ahead: True
+# True: only the first window of the next stream is read ahead, the others in place; the worker
+# holds less (one ERA5 target window instead of two) and hides a bit less
+stream_read_ahead_first_window: False
