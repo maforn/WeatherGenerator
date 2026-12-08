@@ -334,7 +334,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """The target local coordinates of the anemoi target grids, computed here once: the
         workers fork from this process and share them."""
         for stream_name, stream_ds in self.streams_datasets.items():
-            reader = stream_ds.readers[0]
+            # the grid of the first file with data in the stage (the others have none)
+            reader = next((r for r in stream_ds.readers if r.length() > 0), None)
             if isinstance(reader, DataReaderAnemoi) and not is_stream_forcing(
                 stream_ds.info, self._stage
             ):

@@ -764,10 +764,13 @@ def _coords_keys(coords: Tensor) -> Tensor:
 def build_target_coords_table(grid, hl, num_geoinfos, verts_rots, verts_local, nctrs):
     """get_target_coords_local of all points of a grid (float32 lat, lon), with zero times and
     geoinfos. The other columns depend only on the point (elementwise math on its coordinates and
-    on its cell, which they give), so target windows can take the rows of their points from here.
+    on its cell, which they give), so target windows can take the rows of their points from here,
+    as long as CPU float32 matmuls stay float32 (not with set_float32_matmul_precision("medium")).
+    Points with NaN coordinates, which windows never hold, are left out.
     Returns the sorted keys of the points (_coords_keys) and their rows.
     """
     grid = torch.as_tensor(grid)
+    grid = grid[torch.isfinite(grid).all(dim=1)]
     idxs_ord, counts = hpy_cell_splits(grid, hl)
     grid = grid[torch.from_numpy(idxs_ord)]
     rows = get_target_coords_local(
