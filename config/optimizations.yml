@@ -136,6 +136,11 @@ source_build_threads: 4
 # instead of with any() over each short row (the same rows)
 nan_filter_by_column: True
 
+# data loader (with target_subsample_in_reader): the kept rows of an anemoi target window are
+# copied one selected variable at a time, a chunk of rows at a time, on this many threads in each
+# worker (the same arrays)
+target_subset_take_threads: 4
+
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
 # (otherwise there is no EMA model)

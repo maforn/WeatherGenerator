@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import override
 
@@ -57,11 +58,45 @@ def _take_var_axis(
     return np.ascontiguousarray(selected.transpose(0, 2, 1)).reshape(n_time * n_grid, n_sel)
 
 
+# rows per chunk of _take_rows_chunks: a chunk of the selected variables stays in the cache for
+# the transpose; not a power of two, so its rows do not share cache sets
+_TAKE_CHUNK = 10_000
+
+
+def _take_rows_chunks(arr, g_rows, bounds, var_idxs, outs, num_threads):
+    """The copies of _take_rows, each selected variable alone (np.take reads its row of the cube in
+    order) into a buffer of a chunk of rows that stays in the cache for the transpose. The chunks
+    run on num_threads threads, each with its own buffer: np.take and the copies release the GIL"""
+    var_idxs = [np.asanyarray(v, dtype=np.intp) for v in var_idxs]
+    chunks = [
+        (t, a, min(a + _TAKE_CHUNK, bounds[t + 1]))
+        for t in range(len(bounds) - 1)
+        for a in range(bounds[t], bounds[t + 1], _TAKE_CHUNK)
+    ]
+
+    def take(chunks):
+        buf = np.empty((max(map(len, var_idxs), default=0), _TAKE_CHUNK), dtype=arr.dtype)
+        for t, a, b in chunks:
+            for out, v in zip(outs, var_idxs, strict=True):
+                block = buf[: len(v), : b - a]
+                for k, var in enumerate(v):
+                    # g_rows are in range: mode="clip" only skips the buffer of mode="raise"
+                    np.take(arr[t, var], g_rows[a:b], out=block[k], mode="clip")
+                out[a:b] = block.T
+
+    if num_threads == 1:
+        take(chunks)
+        return
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(take, [chunks[i::num_threads] for i in range(num_threads)]))
+
+
 def _take_rows(
-    arr: NDArray[np.float32], rows: NDArray[np.int64], var_idxs: list
+    arr: NDArray[np.float32], rows: NDArray[np.int64], var_idxs: list, num_threads: int = 0
 ) -> list[NDArray[np.float32]]:
     """``[_take_var_axis(arr, v)[rows] for v in var_idxs]`` for a (time, var, grid) cube without
-    copying every row first: the same arrays. ``rows`` index the time-major (time, grid) points."""
+    copying every row first: the same arrays. ``rows`` index the time-major (time, grid) points.
+    With num_threads > 0 (target_subset_take_threads) _take_rows_chunks makes the copies."""
     n_time, _, n_grid = arr.shape
     order = None
     if len(rows) > 1 and np.any(rows[1:] < rows[:-1]):
@@ -70,12 +105,15 @@ def _take_rows(
     t_rows, g_rows = np.divmod(rows, n_grid)
     bounds = np.searchsorted(t_rows, np.arange(n_time + 1))
     outs = [np.empty((len(rows), len(v)), dtype=arr.dtype) for v in var_idxs]
-    for t in range(n_time):
-        start, end = bounds[t], bounds[t + 1]
-        if start < end:
-            block = np.take(arr[t], g_rows[start:end], axis=1)
-            for out, v in zip(outs, var_idxs, strict=True):
-                out[start:end] = block[np.asanyarray(v, dtype=np.intp)].T
+    if num_threads > 0:
+        _take_rows_chunks(arr, g_rows, bounds, var_idxs, outs, num_threads)
+    else:
+        for t in range(n_time):
+            start, end = bounds[t], bounds[t + 1]
+            if start < end:
+                block = np.take(arr[t], g_rows[start:end], axis=1)
+                for out, v in zip(outs, var_idxs, strict=True):
+                    out[start:end] = block[np.asanyarray(v, dtype=np.intp)].T
     if order is not None:
         for i, out in enumerate(outs):
             outs[i] = np.empty_like(out)
@@ -320,7 +358,9 @@ class DataReaderAnemoi(DataReaderTimestep):
             n_grid = len(self._latlon)
             if subset is not None and cube.shape[0] == len(t_idxs) and cube.shape[2] == n_grid:
                 rows = shuffle_idxs(*subset, len(t_idxs) * n_grid)
-                geoinfos, data = _take_rows(cube, rows, [self.geoinfo_idx, channels_idx])
+                geoinfos, data = _take_rows(
+                    cube, rows, [self.geoinfo_idx, channels_idx], self.target_subset_take_threads
+                )
                 coords = self._latlon[rows % n_grid]
                 datetimes = self.ds.dates[didx_start:didx_end][rows // n_grid]
             else:

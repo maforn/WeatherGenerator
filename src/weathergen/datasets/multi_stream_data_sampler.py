@@ -379,6 +379,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 ds.target_subsample_in_reader = cf.get("target_subsample_in_reader", False)
                 ds.normalize_threads = cf.get("normalize_threads", 0)
                 ds.nan_filter_by_column = cf.get("nan_filter_by_column", False)
+                ds.target_subset_take_threads = cf.get("target_subset_take_threads", 0)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
