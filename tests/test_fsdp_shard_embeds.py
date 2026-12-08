@@ -26,6 +26,7 @@ import datetime
 import functools
 import os
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.fsdp import OffloadPolicy, fully_shard, register_fsdp_forward_method
@@ -262,7 +263,7 @@ def _log_fsdp(log):
     wrap(FSDPState, "_root_post_backward_final_callback", lambda state: "")
 
 
-def _run_steps(rank, store, out, early_reduce):
+def _run_steps(rank, store, out, early_reduce, linear_bf16):
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     dist.init_process_group(
         "gloo",
@@ -276,7 +277,7 @@ def _run_steps(rank, store, out, early_reduce):
     _log_fsdp(log)
     torch.manual_seed(0)
     root = RootWithPartial()
-    shard_stream_embeds(root.embed_engine, OffloadPolicy(), early_reduce=early_reduce)
+    shard_stream_embeds(root.embed_engine, OffloadPolicy(), linear_bf16, early_reduce)
     fully_shard(root)
     for embed in root.embed_engine.embeds.values():  # as init_model_and_shard
         for method in ("forward_channels", "forward_columns"):
@@ -304,23 +305,24 @@ def _run_steps(rank, store, out, early_reduce):
     dist.destroy_process_group()
 
 
-def _spawn_steps(tmp_path, early_reduce):
-    out = tmp_path / f"steps_{early_reduce}"
-    args = (tmp_path / f"store_steps_{early_reduce}", out, early_reduce)
+def _spawn_steps(tmp_path, early_reduce, linear_bf16):
+    out = tmp_path / f"steps_{early_reduce}_{linear_bf16}"
+    args = (tmp_path / f"store_steps_{early_reduce}_{linear_bf16}", out, early_reduce, linear_bf16)
     torch.multiprocessing.spawn(_run_steps, args=args, nprocs=2, join=True)
     return [torch.load(f"{out}_{rank}.pt") for rank in range(2)]
 
 
-def test_fsdp_shard_embeds_early_reduce(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linear_bf16", [False, True])
+def test_fsdp_shard_embeds_early_reduce(tmp_path, monkeypatch, linear_bf16):
     """`fsdp_shard_embeds_early_reduce`: two steps under CPU autocast with an SGD step between,
     on ranks with different numbers of patches (rank 1: one geo patch, so no chunks, and two obs
     patches as a spoofed source). Losses, gradients and weights must be the same bytes as
     without the option, and both ranks must make the same FSDP calls in the same order. Each
     embedding must be resharded and reduced once per step, in the backward before the final
     callback. Only partial on step 0 is left to the final callback: its offset gets no
-    gradient there."""
+    gradient there. Also with fsdp_shard_embeds_bf16."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    late, early = _spawn_steps(tmp_path, False), _spawn_steps(tmp_path, True)
+    late, early = (_spawn_steps(tmp_path, early, linear_bf16) for early in (False, True))
 
     for run in (late, early):
         assert [s["log"] for s in run[0]["steps"]] == [s["log"] for s in run[1]["steps"]]
