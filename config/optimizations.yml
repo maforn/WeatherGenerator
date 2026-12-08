@@ -25,7 +25,7 @@ decoder_gather_after_kv_projection: True
 source_tokens_in_mixed_precision: True
 
 # data loader: convert the source tokens to that dtype on this many threads in each worker, each
-# on a range of the tokens; same values
+# on a range of the tokens; same values (needs one torch thread per worker)
 source_cast_threads: 4
 
 # target coordinates in the mixed-precision dtype, converted in the data loader workers, for
