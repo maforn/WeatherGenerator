@@ -67,7 +67,7 @@ class Decoder(torch.nn.Module):
         return self.out(output)
 
 
-def run(num_chunks, head_in_chunk, tc_in_chunk=False, ens_size=1, nan=False):
+def run(num_chunks, head_in_chunk, tc_in_chunk=False, ens_size=1, nan=False, dco=False):
     torch.manual_seed(0)
     model = Model.__new__(Model)
     torch.nn.Module.__init__(model)
@@ -78,6 +78,7 @@ def run(num_chunks, head_in_chunk, tc_in_chunk=False, ens_size=1, nan=False):
             "decoder_num_chunks": num_chunks,
             "decoder_pred_head_in_chunk": head_in_chunk,
             "decoder_tc_tokens_in_chunk": tc_in_chunk,
+            "decoder_checkpoint_outer": dco,
         }
     )
     model.num_aux_tokens, model.num_healpix_cells, model.streams = 1, CELLS, {"s": None}
@@ -113,11 +114,12 @@ def run(num_chunks, head_in_chunk, tc_in_chunk=False, ens_size=1, nan=False):
     return pred, loss, [tokens.grad] + [p.grad for p in model.parameters()], saved
 
 
+@pytest.mark.parametrize("dco", [False, True])
 @pytest.mark.parametrize("ens_size", [1, 2])
 @pytest.mark.parametrize("options", OPTIONS)
-def test_one_chunk_same_bytes(options, ens_size):
-    pred_off, loss_off, grads_off, _ = run(1, False, False, ens_size)
-    pred_on, loss_on, grads_on, _ = run(1, *options, ens_size)
+def test_one_chunk_same_bytes(options, ens_size, dco):
+    pred_off, loss_off, grads_off, _ = run(1, False, False, ens_size, dco=dco)
+    pred_on, loss_on, grads_on, _ = run(1, *options, ens_size, dco=dco)
     assert pred_on.shape == (ens_size, NUM_POINTS, CHANNELS)
     assert torch.equal(pred_off, pred_on)
     assert torch.equal(loss_off, loss_on)
@@ -125,11 +127,12 @@ def test_one_chunk_same_bytes(options, ens_size):
         assert torch.equal(g_off, g_on)
 
 
+@pytest.mark.parametrize("dco", [False, True])
 @pytest.mark.parametrize("ens_size", [1, 2])
 @pytest.mark.parametrize("options", OPTIONS)
-def test_three_chunks_close(options, ens_size):
-    pred_off, loss_off, grads_off, _ = run(3, False, False, ens_size)
-    pred_on, loss_on, grads_on, _ = run(3, *options, ens_size)
+def test_three_chunks_close(options, ens_size, dco):
+    pred_off, loss_off, grads_off, _ = run(3, False, False, ens_size, dco=dco)
+    pred_on, loss_on, grads_on, _ = run(3, *options, ens_size, dco=dco)
     assert pred_on.shape == (ens_size, NUM_POINTS, CHANNELS)
     torch.testing.assert_close(pred_on, pred_off, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(loss_on, loss_off, rtol=1e-5, atol=1e-6)
