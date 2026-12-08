@@ -800,6 +800,7 @@ class Trainer(TrainerBase):
                     "target_and_aux_calc"
                 )
                 release_targets = False
+        zero_grad_after_step = self.cf.get("zero_grad_after_step", False)
         for bidx, batch in self.train_batches(dataset_iter):
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
@@ -926,6 +927,12 @@ class Trainer(TrainerBase):
             # EMA update
             if self.validate_with_ema:
                 self.ema_model.update(self.cf.general.istep * batch_size_total, batch_size_total)
+
+            if zero_grad_after_step:
+                # nothing reads the gradients after the step, and otherwise they stay alive
+                # through the next forward
+                for optimizer in self.optimizers:
+                    optimizer.zero_grad()
 
             # Compute collapse monitoring metrics
             if self.collapse_monitor.should_compute(self.cf.general.istep):

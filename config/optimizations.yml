@@ -63,6 +63,10 @@ train_gc_collect_every_step: True
 # compute the collapse metrics)
 release_targets_before_backward: True
 
+# free the gradients after the optimizer and EMA step instead of before the next backward, so
+# they are not kept through the next forward (lower peak only when the peak is in the forward)
+zero_grad_after_step: True
+
 # data loader: each of the two target tokenizer calls computes only the fields its caller
 # uses (values or coordinates)
 target_requested_fields_only: True
