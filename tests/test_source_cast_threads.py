@@ -21,7 +21,12 @@ import pytest
 import torch
 
 from weathergen.datasets import stream_data
-from weathergen.datasets.stream_data import CAST_RANGE_ELEMENTS, StreamData, _cast_ranges
+from weathergen.datasets.stream_data import (
+    CAST_RANGE_ELEMENTS,
+    StreamData,
+    _cast_ranges,
+    _cast_threads,
+)
 from weathergen.train.utils import TRAIN
 
 NUM_CELLS = 12
@@ -101,13 +106,25 @@ def test_add_source_gives_the_same_tokens(dtype, as_cells, monkeypatch):
 @pytest.mark.parametrize("num", [0, 1, 4096, 4097, 7 * 4096, 7 * 4096 + 1, 10**7 + 3])
 @pytest.mark.parametrize("threads", [2, 3, 4, 8])
 def test_ranges_start_at_multiples_and_cover_the_elements(threads, num):
-    """what the exactness of the cast on ranges rests on (no x86 kernel here depends on the
-    position, so the token tests cannot show it)"""
+    """what the exactness of the cast on ranges rests on: each element in the same part of the
+    kernel (vector body or scalar tail) as in one call"""
     starts, ends = _cast_ranges(num, threads)
     assert [0, *ends] == [*starts, num] or (num == 0 and not starts)
     assert all(a % 4096 == 0 for a in starts)
     assert len(starts) <= threads
     assert num <= threads * CAST_RANGE_ELEMENTS or len(starts) == threads
+
+
+@pytest.mark.parametrize("num", [4097, 3 * 4096 + 5, 2**20 + 3])
+@pytest.mark.parametrize("threads", [2, 3, 4])
+def test_fp64_nan_needs_the_alignment(threads, num):
+    """fp64 -> bf16 writes other NaN bytes in the scalar tail than in the vector body on x86
+    (wg-review), so only ranges where one call has its vector body give the same bytes"""
+    rng = np.random.default_rng(num)
+    bits = rng.integers(0x7FF0000000000001, 0x7FFFFFFFFFFFFFFF, num, dtype=np.uint64)
+    bits[rng.uniform(size=num) < 0.5] |= np.uint64(1 << 63)
+    tokens = torch.from_numpy(bits.view(np.float64))
+    _same(_cast_threads(tokens, torch.bfloat16, threads), tokens.to(torch.bfloat16))
 
 
 @pytest.mark.parametrize(
