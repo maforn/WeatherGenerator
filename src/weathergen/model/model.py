@@ -1244,8 +1244,12 @@ class Model(torch.nn.Module):
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
                 else:
+                    # decoder_pred_head_in_chunk: the head runs on each decoder chunk, so the
+                    # decoder output of all chunks is not concatenated
+                    head_in_chunk = self.cf.get("decoder_pred_head_in_chunk", False)
                     tc_tokens = self._predict_target_tokens_chunked(
                         self.target_token_engines[stream_name],
+                        head=self.pred_heads[stream_name] if head_in_chunk else None,
                         latent=tokens_nbors,
                         output=tc_tokens,
                         latent_lens=tokens_nbors_lens,
@@ -1255,7 +1259,7 @@ class Model(torch.nn.Module):
                     )
 
                     # final prediction head to map back to physical space
-                    pred = self.pred_heads[stream_name](tc_tokens)
+                    pred = tc_tokens if head_in_chunk else self.pred_heads[stream_name](tc_tokens)
 
             # recover batch dimension (ragged, so as list)
             pred = torch.split(pred, t_coords_lens, dim=1)
@@ -1267,18 +1271,27 @@ class Model(torch.nn.Module):
         return output
 
     def _predict_target_tokens_chunked(
-        self, engine, latent, output, latent_lens, output_lens, coordinates, latent_index=None
+        self,
+        engine,
+        latent,
+        output,
+        latent_lens,
+        output_lens,
+        coordinates,
+        latent_index=None,
+        head=None,
     ) -> torch.Tensor:
         """Run the target prediction engine over contiguous groups of decoder cells.
 
         With latent_index (rows of latent forming the packed neighbourhoods), the groups slice
-        latent_index and every group gets the whole latent.
+        latent_index and every group gets the whole latent. With head, the head runs on the
+        output of each group and its outputs are returned.
         """
         # only engines that support it get latent_index
         idx_kwarg = {} if latent_index is None else {"latent_index": latent_index}
         num_chunks = self.cf.get("decoder_num_chunks", 1)
         if num_chunks <= 1:
-            return engine(
+            out = engine(
                 latent=latent,
                 output=output,
                 latent_lens=latent_lens,
@@ -1286,6 +1299,7 @@ class Model(torch.nn.Module):
                 coordinates=coordinates,
                 **idx_kwarg,
             )
+            return out if head is None else head(out)
 
         # latent_lens / output_lens carry a leading zero; cells are packed in the same order
         num_cells = latent_lens.shape[0] - 1
@@ -1321,6 +1335,8 @@ class Model(torch.nn.Module):
                 coordinates=chunk_coords,
                 **chunk_idx_kwarg,
             )
-            outs.append(out[:0] if is_empty else out)
+            out = out[:0] if is_empty else out
+            outs.append(out if head is None else head(out))
 
-        return torch.cat(outs)
+        # the head's outputs are [ensemble, points, channels]
+        return torch.cat(outs, dim=0 if head is None else 1)

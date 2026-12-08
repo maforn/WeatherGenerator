@@ -47,6 +47,10 @@ embed_index_copy: True
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
 
+# with decoder_num_chunks > 1: the prediction head runs on each decoder chunk, so neither the
+# decoder output of all chunks (a float32 cat) nor its gradient is built
+decoder_pred_head_in_chunk: True
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
