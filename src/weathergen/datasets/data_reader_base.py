@@ -452,12 +452,19 @@ class DataReaderBase(metaclass=ABCMeta):
 
         return rdata
 
-    def get_target_subset(self, idx: TIndex, rng, shuffle: bool, num_subset: int) -> ReaderData:
+    def get_target_subset(
+        self, idx: TIndex, rng, shuffle: bool, num_subset: int, read=None
+    ) -> ReaderData:
         """get_target(idx).shuffle(rng, shuffle, num_subset); readers that can keep only those
-        rows while reading override it (the same rows and the same draw)"""
-        rdata = self.get_target(idx)
+        rows while reading override it (the same rows and the same draw). read: a future of
+        read_target_subset(idx, num_subset), run ahead (stream_read_ahead)"""
+        rdata = self.get_target(idx) if read is None else read.result()
         with io_timer(self.stream_info["name"], "target shuffle + remove nan coords"):
             return rdata.shuffle(rng, shuffle, num_subset)
+
+    def read_target_subset(self, idx: TIndex, num_subset: int):
+        """The reading of get_target_subset, which draws no random numbers"""
+        return self.get_target(idx)
 
     def get_target_points(self, idx: TIndex) -> ReaderData:
         """
