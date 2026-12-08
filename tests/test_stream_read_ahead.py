@@ -15,7 +15,8 @@ and 2 input steps, with and without target values. The windows, every array and 
 must be the same, every reader called with the same windows in the same order, every read done
 ahead used, the draws of target_subsample_in_reader on the main thread (their reading ahead) and
 no thread left afterwards. Teacher windows and the option off keep the reads in place. The anemoi
-reader's subset read ahead gives the same arrays and draws, also for a missing date.
+reader's subset read ahead gives the same arrays and draws, also for a missing date. With
+`stream_read_ahead_first_window` only the first window of a stream goes ahead.
 """
 
 import threading
@@ -104,7 +105,13 @@ class _Reader:
 
 
 def _sampler(
-    log, read_ahead, output_offset=1, with_targets=True, teacher_time_offset=0, time_step=STEP
+    log,
+    read_ahead,
+    output_offset=1,
+    with_targets=True,
+    teacher_time_offset=0,
+    time_step=STEP,
+    first_window=False,
 ):
     files = {"S": [{}, {}], "D": [{}], "F": [{}], "L": [{"subsample": True}, {}]}
     sampler = MultiStreamDataSampler.__new__(MultiStreamDataSampler)
@@ -116,6 +123,7 @@ def _sampler(
         for name, fs in files.items()
     }
     sampler.stream_read_ahead, sampler.teacher_time_offset = read_ahead, teacher_time_offset
+    sampler.stream_read_ahead_first_window = first_window
     sampler._stage, sampler.output_offset, sampler.time_step, sampler.step_timedelta = (
         TRAIN,
         output_offset,
@@ -158,11 +166,21 @@ def _calls(log):
 @pytest.mark.parametrize("num_forecast_steps", [0, 1, 2])
 @pytest.mark.parametrize("output_offset", [0, 1])
 @pytest.mark.parametrize("time_step", [STEP, STEP // 2], ids=["6h", "3h_repeats_windows"])
-def test_same_windows_and_draws(time_step, output_offset, num_forecast_steps, i_max, with_targets):
+@pytest.mark.parametrize("first_window", [False, True], ids=["all_windows", "first_window"])
+def test_same_windows_and_draws(
+    first_window, time_step, output_offset, num_forecast_steps, i_max, with_targets
+):
     runs = {}
     for read_ahead in (False, True):
         log, threads = [], threading.active_count()
-        sampler = _sampler(log, read_ahead, output_offset, with_targets, time_step=time_step)
+        sampler = _sampler(
+            log,
+            read_ahead,
+            output_offset,
+            with_targets,
+            time_step=time_step,
+            first_window=first_window,
+        )
         windows, reads_ahead = _windows(sampler, num_forecast_steps, i_max)
         assert threading.active_count() == threads
         runs[read_ahead] = windows, log, sampler.rng.bit_generator.state, reads_ahead
@@ -175,15 +193,28 @@ def test_same_windows_and_draws(time_step, output_offset, num_forecast_steps, i_
     # the first stream is read in place, every read done ahead is used
     assert reads_on[0] is None and all(r == {} for r in reads_on[1:])
     assert all(main for *_, main in log)
-    # a window read twice is read ahead once, the second time in place
+    # a window read twice is read ahead once, the second time in place; with first_window only
+    # the first window of a stream goes ahead
+    firsts = {}
+    for name, stream in sampler.streams_datasets.items():
+        source_idxs, target_idxs = sampler._data_window_idxs(
+            10, num_forecast_steps, i_max, stream.readers
+        )
+        windows = [("source", i) for i in source_idxs] + [("target", i) for i in target_idxs]
+        firsts[name] = windows[:1]
     seen = set()
     for name, call, idx, main in log_on:
-        assert main == (name.startswith("S") or call == "draw" or (name, call, idx) in seen)
+        type = "source" if call == "source" else "target"
+        in_place = first_window and [(type, idx)] != firsts[name[0]]
+        assert main == (
+            name.startswith("S") or call == "draw" or (name, call, idx) in seen or in_place
+        )
         seen.add((name, call, idx))
 
 
-def test_reads_of_the_next_stream_run_ahead():
-    sampler = _sampler([], True)
+@pytest.mark.parametrize("first_window", [False, True], ids=["all_windows", "first_window"])
+def test_reads_of_the_next_stream_run_ahead(first_window):
+    sampler = _sampler([], True, first_window=first_window)
     sampler.streams_datasets["D"].readers[0].started = started = threading.Event()
     streams_reads = sampler._streams_reads_ahead(10, 2, 2)
     assert next(streams_reads) is None
@@ -191,7 +222,7 @@ def test_reads_of_the_next_stream_run_ahead():
     assert started.wait(10)
     sampler._get_data_windows(10, 2, 2, sampler.streams_datasets["S"].readers, None)
     reads_d = next(streams_reads)
-    assert sorted(k[1:] for k in reads_d) == [("target", 11), ("target", 12)]
+    assert sorted(k[1:] for k in reads_d) == [("target", 11), ("target", 12)][: 2 - first_window]
     streams_reads.close()
 
 
