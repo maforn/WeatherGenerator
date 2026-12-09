@@ -24,6 +24,16 @@ decoder_gather_after_kv_projection: True
 # the GPU
 source_tokens_in_mixed_precision: True
 
+# data loader: convert the source tokens to that dtype on this many threads in each worker, each
+# on a range of the tokens; same values (needs one torch thread per worker)
+source_cast_threads: 4
+
+# target coordinates in the mixed-precision dtype, converted in the data loader workers, for
+# streams with a linear coordinate embedding: the embedding and the decoder's AdaLayerNorms cast
+# them to it first anyway (smaller in shared memory, in the host-to-device copy and on the GPU,
+# where under FSDP the decoder units still make an fp32 copy in each forward)
+target_coords_in_mixed_precision: True
+
 # keep the source tokens in pinned CPU memory; the embedding copies them to the GPU when it
 # runs (also in the recompute), so no GPU copy of the input batch is kept through the step
 source_tokens_on_cpu: True
@@ -99,8 +109,9 @@ obs_read_window_rows: True
 obs_columns_take: True
 
 # data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
-# one thread)
-loader_worker_num_threads: 4
+# one thread); 0 here: it hangs forked workers (training), and the threaded loader options need
+# one torch thread
+loader_worker_num_threads: 0
 
 # data loader: normalize the geoinfos of all channels at once, in place, when they and their
 # statistics have the same dtype (same values as the loop over channels)
@@ -113,6 +124,15 @@ reader_torch_ops: True
 # data loader: with obs_columns_take, split the columns on this many threads in each worker, each on
 # a range of rows; same arrays
 obs_columns_take_threads: 4
+
+# data loader: anemoi targets with max_num_targets (ERA5) keep only the subsampled rows while
+# reading, before the channel selection copies all rows of the window; the same rows, the same
+# random draw
+target_subsample_in_reader: True
+
+# data loader: normalize the data and geoinfos of the readers in place on this many threads in each
+# worker, each on a range of rows (not with reader_torch_ops); same values
+normalize_threads: 4
 
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
@@ -132,6 +152,28 @@ source_direct_build: True
 # data loader (with source_direct_build): NaN masking of those tokens with one torch.nan_to_num_
 # pass instead of a boolean-mask assignment (same values)
 source_nan_to_num: True
+
+# data loader: the target local coordinates of all points of each anemoi target grid are computed
+# once, before the workers start, and each target window takes the rows of its points (same values)
+target_coords_table: True
+
+# data loader (with source_direct_build): build those tokens on this many threads in each worker,
+# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker:
+# with loader_worker_num_threads the build stays serial)
+source_build_threads: 4
+
+# data loader: the NaN filter of the readers' rows checks the geoinfos one column at a time
+# instead of with any() over each short row (the same rows)
+nan_filter_by_column: True
+
+# data loader: the NaN filter of the readers' rows first looks for any NaN with one min per array;
+# without one it keeps every row without a NaN mask of each row (the same rows)
+nan_filter_any_first: True
+
+# data loader (with target_subsample_in_reader): the kept rows of an anemoi target window are
+# copied one selected variable at a time, a chunk of rows at a time, on this many threads in each
+# worker (the same arrays)
+target_subset_take_threads: 4
 
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
@@ -180,6 +222,10 @@ fsdp_shard_embeds_bf16: True
 # requires: fsdp_shard_embeds
 fsdp_shard_embeds_early_reduce: True
 
+# data loader: the cyclic garbage collector is paused while a batch is built; its many small
+# objects set off hundreds of collections per batch, while reference counting frees them anyway
+get_batch_gc_pause: True
+
 # data loader: order the points of each healpix cell (hpy_cell_splits) with one stable sort of
 # one uint64 key instead of np.lexsort of two keys; same order, about twice as fast
 hpy_sort_key: True
@@ -192,6 +238,26 @@ hpy_ang2pix_threads: 4
 # whole cells after a radix sort by cell; same order
 hpy_sort_threads: 4
 
+# data loader: with hpy_sort_key and as many hpy_ang2pix_threads as hpy_sort_threads, those
+# threads compute the cell ids and group the points by cell chunk by chunk, then sort each range
+# of cells; same order
+hpy_sort_chunks: True
+
+# data loader: the points sorted by healpix cell are placed into their token slots with one boolean
+# mask (hpy_splits), and without padding split with no buffer; same tokens and lengths
+hpy_splits_masked: True
+
 # data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
 # the only field the tokenization reads, and with one time step no mask at all; same tokens
 tokenize_spacetime_coords_only: True
+
+# data loader: the reads of the next stream run on a thread while a stream is read, tokenized and
+# built; the same windows, reads and random draws in the same order (teacher windows read in place)
+stream_read_ahead: True
+# True: only the first window of the next stream is read ahead, the others in place; the worker
+# holds less (one ERA5 target window instead of two) and hides a bit less
+stream_read_ahead_first_window: False
+
+# data loader: the batch's NaN check stops at the first target value that is not NaN, instead
+# of concatenating each stream's target tokens and testing all of them (same answer)
+target_nan_first_value: True

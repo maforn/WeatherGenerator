@@ -9,6 +9,7 @@
 
 import logging
 from abc import abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -194,7 +195,10 @@ class ReaderData:
         return len(self.datetimes)
 
     def remove_nan_coords_and_geoinfos(
-        self, skip_all_valid_filter_copy: bool = False
+        self,
+        skip_all_valid_filter_copy: bool = False,
+        nan_filter_by_column: bool = False,
+        nan_filter_any_first: bool = False,
     ) -> "ReaderData":
         """
         Remove all data points where coords or geoinfos contain NaN
@@ -203,13 +207,23 @@ class ReaderData:
         -------
         self
         """
-        idx_valid = ~np.isnan(self.coords)
-        # filter should be if any (of the two) coords is NaN
-        idx_valid = np.logical_and(idx_valid[:, 0], idx_valid[:, 1])
+        if nan_filter_any_first and not (_has_nan(self.coords) or _has_nan(self.geoinfos)):
+            # no NaN at all: every row is valid, without a NaN mask of each row
+            idx_valid = np.ones(len(self.coords), dtype=bool)
+        else:
+            idx_valid = ~np.isnan(self.coords)
+            # filter should be if any (of the two) coords is NaN
+            idx_valid = np.logical_and(idx_valid[:, 0], idx_valid[:, 1])
 
-        # also filter rows where any geoinfo field is NaN
-        idx_valid_geoinfos = ~np.isnan(self.geoinfos).any(axis=1)
-        idx_valid = np.logical_and(idx_valid, idx_valid_geoinfos)
+            # also filter rows where any geoinfo field is NaN
+            if nan_filter_by_column:
+                # the same rows, one geoinfo column at a time: any() over the short rows is slow
+                nan = np.isnan(self.geoinfos)
+                for k in range(nan.shape[1]):
+                    idx_valid &= ~nan[:, k]
+            else:
+                idx_valid_geoinfos = ~np.isnan(self.geoinfos).any(axis=1)
+                idx_valid = np.logical_and(idx_valid, idx_valid_geoinfos)
 
         # apply (datapoints without values have no data rows); when every row is valid, the
         # option keeps views instead of copies. The normalization after it works in place, so
@@ -233,24 +247,10 @@ class ReaderData:
         self
         """
 
+        idxs_subset = shuffle_idxs(rng, shuffle, num_subset, self.coords.shape[0])
         # nothing to be done
-        if num_subset < 0 and shuffle is False:
+        if idxs_subset is None:
             return self
-
-        num_datapoints = self.coords.shape[0]
-        if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
-            return self
-
-        # only shuffling
-        if num_subset == -1 and shuffle is True:
-            num_subset = num_datapoints
-
-        # ensure num_subset <= num_datapoints
-        num_subset = min(num_subset, num_datapoints)
-
-        idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
-        if shuffle is False:
-            idxs_subset = np.sort(idxs_subset)
 
         self.coords = self.coords[idxs_subset]
         self.geoinfos = self.geoinfos[idxs_subset]
@@ -259,6 +259,33 @@ class ReaderData:
         self.datetimes = self.datetimes[idxs_subset]
 
         return self
+
+
+def shuffle_idxs(rng, shuffle: bool, num_subset: int, num_datapoints: int) -> NDArray | None:
+    """The rows that ReaderData.shuffle(rng, shuffle, num_subset) keeps of num_datapoints rows;
+    None when it keeps every row in its order (and draws nothing)."""
+    # nothing to be done
+    if num_subset < 0 and shuffle is False:
+        return None
+    if (num_datapoints == 0) or (num_datapoints < num_subset and shuffle is False):
+        return None
+
+    # only shuffling
+    if num_subset == -1 and shuffle is True:
+        num_subset = num_datapoints
+
+    # ensure num_subset <= num_datapoints
+    num_subset = min(num_subset, num_datapoints)
+
+    idxs_subset = rng.choice(num_datapoints, num_subset, replace=False)
+    if shuffle is False:
+        idxs_subset = np.sort(idxs_subset)
+    return idxs_subset
+
+
+def _has_nan(a: NDArray) -> bool:
+    """Whether a holds a NaN, in one pass without a mask: numpy's min propagates NaN"""
+    return a.size > 0 and bool(np.isnan(a.min()))
 
 
 def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
@@ -302,6 +329,21 @@ def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
     )
 
 
+def _sub_div_threads(data, mean, stdev, num_threads):
+    """``data -= mean; data /= stdev`` on num_threads ranges of rows at once: the same ufuncs on
+    each element (they release the GIL)"""
+
+    def sub_div(a, b):
+        rows = data[a:b]
+        np.subtract(rows, mean, out=rows)
+        np.divide(rows, stdev, out=rows)
+
+    bounds = np.linspace(0, len(data), num_threads + 1).astype(int).tolist()
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(sub_div, bounds[:-1], bounds[1:]))
+    return data
+
+
 class DataReaderBase(metaclass=ABCMeta):
     """
     Base class for data readers.
@@ -318,6 +360,11 @@ class DataReaderBase(metaclass=ABCMeta):
     normalize_geoinfos_in_place = False
     reader_torch_ops = False
     obs_columns_take_threads = 0
+    target_subsample_in_reader = False
+    normalize_threads = 0
+    nan_filter_by_column = False
+    nan_filter_any_first = False
+    target_subset_take_threads = 0
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
@@ -425,6 +472,20 @@ class DataReaderBase(metaclass=ABCMeta):
             rdata = self._get(idx, self.target_idx)
 
         return rdata
+
+    def get_target_subset(
+        self, idx: TIndex, rng, shuffle: bool, num_subset: int, read=None
+    ) -> ReaderData:
+        """get_target(idx).shuffle(rng, shuffle, num_subset); readers that can keep only those
+        rows while reading override it (the same rows and the same draw). read: a future of
+        read_target_subset(idx, num_subset), run ahead (stream_read_ahead)"""
+        rdata = self.get_target(idx) if read is None else read.result()
+        with io_timer(self.stream_info["name"], "target shuffle + remove nan coords"):
+            return rdata.shuffle(rng, shuffle, num_subset)
+
+    def read_target_subset(self, idx: TIndex, num_subset: int):
+        """The reading of get_target_subset, which draws no random numbers"""
+        return self.get_target(idx)
 
     def get_target_points(self, idx: TIndex) -> ReaderData:
         """
@@ -586,6 +647,7 @@ class DataReaderBase(metaclass=ABCMeta):
         stdev: NDArray[np.floating],
         name: str,
         torch_ops: bool = False,
+        num_threads: int = 0,
     ) -> NDArray[DType]:
         """
         Helper function to normalize data
@@ -604,6 +666,9 @@ class DataReaderBase(metaclass=ABCMeta):
             name of the data (for error messages)
         torch_ops :
             in-place path as torch ops, on the torch threads (reader_torch_ops)
+        num_threads :
+            otherwise the in-place path on this many threads, each on a range of rows
+            (normalize_threads)
 
         Returns
         -------
@@ -625,6 +690,8 @@ class DataReaderBase(metaclass=ABCMeta):
             if torch_ops and data.flags.writeable:
                 data_t = torch.from_numpy(data)
                 data_t.sub_(torch.from_numpy(mean_vec)).div_(torch.from_numpy(std_vec))
+            elif num_threads > 1 and data.ndim == 2:
+                _sub_div_threads(data, mean_vec, std_vec, num_threads)
             else:
                 data -= mean_vec
                 data /= std_vec
@@ -710,6 +777,9 @@ class DataReaderBase(metaclass=ABCMeta):
         mean, stdev = self.mean_geoinfo, self.stdev_geoinfo
         if self.normalize_geoinfos_in_place and geoinfos.dtype == mean.dtype == stdev.dtype:
             # all channels at once with the same float operations as the loop below
+            if self.normalize_threads > 1 and geoinfos.ndim == 2:
+                stdev = np.where(np.isclose(stdev, 0), 1.0, stdev)
+                return _sub_div_threads(geoinfos, mean, stdev, self.normalize_threads)
             geoinfos -= mean
             geoinfos /= np.where(np.isclose(stdev, 0), 1.0, stdev)
             return geoinfos
@@ -734,7 +804,13 @@ class DataReaderBase(metaclass=ABCMeta):
         Normalized source data
         """
         return self._normalize(
-            source, self.source_idx, self.mean, self.stdev, "source", self.reader_torch_ops
+            source,
+            self.source_idx,
+            self.mean,
+            self.stdev,
+            "source",
+            self.reader_torch_ops,
+            self.normalize_threads,
         )
 
     def normalize_target_channels(self, target: NDArray[DType]) -> NDArray[DType]:
@@ -751,7 +827,13 @@ class DataReaderBase(metaclass=ABCMeta):
         Normalized target data
         """
         return self._normalize(
-            target, self.target_idx, self.mean, self.stdev, "target", self.reader_torch_ops
+            target,
+            self.target_idx,
+            self.mean,
+            self.stdev,
+            "target",
+            self.reader_torch_ops,
+            self.normalize_threads,
         )
 
     def denormalize_source_channels(self, source: NDArray[DType]) -> NDArray[DType]:

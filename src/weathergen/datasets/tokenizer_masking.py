@@ -19,6 +19,7 @@ from weathergen.datasets.masking import Masker
 from weathergen.datasets.stream_data import SOURCE_MASK_VALUE
 from weathergen.datasets.tokenizer import Tokenizer
 from weathergen.datasets.tokenizer_utils import (
+    build_target_coords_table,
     encode_times_source,
     encode_times_source_runs,
     encode_times_target,
@@ -88,6 +89,9 @@ class TokenizerMasking(Tokenizer):
         source_nan_to_num: bool = False,
         hpy_sort_threads: int = 0,
         tokenize_spacetime_coords_only: bool = False,
+        source_build_threads: int = 0,
+        hpy_sort_chunks: bool = False,
+        hpy_splits_masked: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -111,9 +115,29 @@ class TokenizerMasking(Tokenizer):
         self.hpy_sort_threads = hpy_sort_threads
         # tokenize_spacetime keeps only the coordinates of each time step
         self.tokenize_spacetime_coords_only = tokenize_spacetime_coords_only
+        # target local coordinates of the points of fixed grids, by stream (add_target_coords_table)
+        self.target_coords_tables = {}
+        # threads for the direct build of the source tokens (see _source_tokens_threads), 0: none
+        self.source_build_threads = source_build_threads
+        # the cell ids and the key sort on those threads chunk by chunk (see hpy_cell_splits)
+        self.hpy_sort_chunks = hpy_sort_chunks
+        # the sorted points placed into their token slots with one boolean mask (see hpy_splits)
+        self.hpy_splits_masked = hpy_splits_masked
         self.masker = masker
         self.rng = None
         self.token_size = None
+
+    def add_target_coords_table(self, stream_name, grid, num_geoinfos) -> None:
+        """Compute the target local coordinates of all points of the stream's grid once, for its
+        target windows (see build_target_coords_table)."""
+        self.target_coords_tables[stream_name] = build_target_coords_table(
+            grid,
+            self.hl_target,
+            num_geoinfos,
+            self.hpy_verts_rots_target,
+            self.hpy_verts_local_target,
+            self.hpy_nctrs_target,
+        )
 
     def reset_rng(self, rng) -> None:
         """
@@ -150,6 +174,8 @@ class TokenizerMasking(Tokenizer):
                 sort_key=self.hpy_sort_key,
                 ang2pix_threads=self.hpy_ang2pix_threads,
                 sort_threads=self.hpy_sort_threads,
+                sort_chunks=self.hpy_sort_chunks,
+                splits_masked=self.hpy_splits_masked,
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 
@@ -242,6 +268,7 @@ class TokenizerMasking(Tokenizer):
                 SOURCE_MASK_VALUE,
                 counts_bincount=self.masked_counts_bincount,
                 nan_to_num=self.source_nan_to_num,
+                num_threads=self.source_build_threads,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(
@@ -301,6 +328,7 @@ class TokenizerMasking(Tokenizer):
             encode_times_target,
             need_values=not self.target_requested_fields_only,
             counts_bincount=self.masked_counts_bincount,
+            coords_table=self.target_coords_tables.get(stream_info["name"]),
         )
 
         # the raw times and coords, and the order of the points, are what output writing needs,

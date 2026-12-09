@@ -7,10 +7,13 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import contextlib
 import dataclasses
+import gc
 import logging
 import pathlib
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -71,14 +74,51 @@ def set_loader_worker_threads(num_threads: int) -> None:
         torch.set_num_threads(num_threads)
 
 
+@contextlib.contextmanager
+def gc_paused(pause: bool):
+    """With pause, the cyclic garbage collector is off inside the block, and on again after it if it
+    was on before (get_batch_gc_pause: a batch's many small objects set off hundreds of
+    collections, while reference counting frees them anyway)"""
+    paused = pause and gc.isenabled()
+    if paused:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if paused:
+            gc.enable()
+
+
+def get_target_coords_dtype(cf: Config, stream_info: dict) -> torch.dtype | None:
+    """
+    Dtype the data loader workers convert the target coordinates of a stream to, None to keep them.
+
+    With ``target_coords_in_mixed_precision`` the coordinates of streams with a linear coordinate
+    embedding are converted to the mixed-precision dtype: that embedding and the AdaLayerNorms of
+    the decoder, their only users, start with a Linear layer, which casts them to it first anyway.
+    The mlp embedding starts with a LayerNorm, and without ``with_mixed_precision`` the model runs
+    in fp32, so there the coordinates are kept as they are. A stream with ``pred_spatial_shared``
+    uses the embedding of that stream. Under FSDP the fp32 decoder units cast their inputs back to
+    fp32 in each forward, so the GPU copy is halved only outside those forwards.
+    """
+    if not (cf.with_mixed_precision and cf.get("target_coords_in_mixed_precision", False)):
+        return None
+    shared = stream_info.get("pred_spatial_shared")
+    embedding_info = cf.streams[shared] if shared is not None else stream_info
+    if (embedding_info.get("embed_target_coords") or {}).get("net") != "linear":
+        return None
+    return get_dtype(cf.mixed_precision_dtype)
+
+
 def collect_datasources(
-    stream_datasets: list, idx: int, type: str, rng, with_values: bool = True
+    stream_datasets: list, idx: int, type: str, rng, with_values: bool = True, reads=None
 ) -> IOReaderData:
     """
     Utility function to collect all sources / targets from streams list
 
     rng and num_subset are used to drop data; with_values=False collects the target points
-    without their values (inference without targets)
+    without their values (inference without targets); reads: the reads done ahead, by
+    (id(reader), type, idx) (stream_read_ahead)
     """
 
     rdatas = []
@@ -101,10 +141,20 @@ def collect_datasources(
 
         sname = ds.stream_info["name"]
         # get source (of potentially multi-step length)
-        rdata = get_reader_data(idx)
+        if type == "target" and with_values and ds.target_subsample_in_reader:
+            # the reader keeps only the rows the shuffle below would keep, with the same draw;
+            # the whole window read ahead is freed right after
+            read = None if reads is None else reads.pop((id(ds), type, idx), None)
+            rdata = ds.get_target_subset(idx, rng, shuffle, num_subset, read)
+            del read
+            shuffle, num_subset = False, -1
+        elif reads is not None and (id(ds), type, idx) in reads:
+            rdata = reads.pop((id(ds), type, idx)).result()
+        else:
+            rdata = get_reader_data(idx)
         with io_timer(sname, f"{type} shuffle + remove nan coords"):
             rdata = rdata.shuffle(rng, shuffle, num_subset).remove_nan_coords_and_geoinfos(
-                ds.skip_all_valid_filter_copy
+                ds.skip_all_valid_filter_copy, ds.nan_filter_by_column, ds.nan_filter_any_first
             )
         with io_timer(sname, f"{type} normalize"):
             rdata.data = normalize_channels(rdata.data)
@@ -132,8 +182,16 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mini_epoch = 0
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
+        self.target_coords_dtypes = {
+            name: get_target_coords_dtype(cf, si) for name, si in cf.streams.items()
+        }
+        self.source_cast_threads = cf.get("source_cast_threads", 0)
+        self.target_nan_first_value = cf.get("target_nan_first_value", False)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
+        self.get_batch_gc_pause = cf.get("get_batch_gc_pause", False)
         self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
+        self.stream_read_ahead = cf.get("stream_read_ahead", False)
+        self.stream_read_ahead_first_window = cf.get("stream_read_ahead_first_window", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -156,6 +214,9 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             source_nan_to_num=cf.get("source_nan_to_num", False),
             hpy_sort_threads=cf.get("hpy_sort_threads", 0),
             tokenize_spacetime_coords_only=cf.get("tokenize_spacetime_coords_only", False),
+            source_build_threads=cf.get("source_build_threads", 0),
+            hpy_sort_chunks=cf.get("hpy_sort_chunks", False),
+            hpy_splits_masked=cf.get("hpy_splits_masked", False),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
@@ -212,6 +273,8 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.check_samples(self._get_fsm())
         self.streams_datasets = self._init_stream_datasets(cf)
         self.streams = cf.streams
+        if cf.get("target_coords_table", False):
+            self._add_target_coords_tables()
 
         # RNG seed setup, see _reset_rng()
         self.data_loader_rng_seed = cf.data_loading.rng_seed
@@ -333,6 +396,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 ds.normalize_geoinfos_in_place = cf.get("normalize_geoinfos_in_place", False)
                 ds.reader_torch_ops = cf.get("reader_torch_ops", False)
                 ds.obs_columns_take_threads = cf.get("obs_columns_take_threads", 0)
+                ds.target_subsample_in_reader = cf.get("target_subsample_in_reader", False)
+                ds.normalize_threads = cf.get("normalize_threads", 0)
+                ds.nan_filter_by_column = cf.get("nan_filter_by_column", False)
+                ds.nan_filter_any_first = cf.get("nan_filter_any_first", False)
+                ds.target_subset_take_threads = cf.get("target_subset_take_threads", 0)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
@@ -345,6 +413,19 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             )
 
         return streams_datasets
+
+    def _add_target_coords_tables(self) -> None:
+        """The target local coordinates of the anemoi target grids, computed here once: the
+        workers fork from this process and share them."""
+        for stream_name, stream_ds in self.streams_datasets.items():
+            # the grid of the first file with data in the stage (the others have none)
+            reader = next((r for r in stream_ds.readers if r.length() > 0), None)
+            if isinstance(reader, DataReaderAnemoi) and not is_stream_forcing(
+                stream_ds.info, self._stage
+            ):
+                self.tokenizer.add_target_coords_table(
+                    stream_name, reader._latlon, reader.get_geoinfo_size()
+                )
 
     def _reset_rng(self) -> np.random.Generator:
         """
@@ -638,6 +719,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             num_output_steps,
             self.num_healpix_cells,
             source_dtype=self.source_dtype,
+            target_coords_dtype=self.target_coords_dtypes.get(stream_info["name"]),
+            source_cast_threads=self.source_cast_threads,
+            target_nan_first_value=self.target_nan_first_value,
         )
 
         sname = stream_info["name"]
@@ -667,7 +751,9 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         return stream_data
 
-    def _get_data_windows(self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+    def _get_data_windows(
+        self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds, reads=None
+    ):
         """
         Collect all data needed for current stream to potentially amortize costs by
         generating multiple samples
@@ -680,7 +766,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             for idx in range(base_idx - num_steps_input_max + 1, base_idx + 1):
                 # TODO: check that we are not out of bounds when we go back in time
 
-                rdata = collect_datasources(stream_ds, idx, "source", self.rng)
+                rdata = collect_datasources(stream_ds, idx, "source", self.rng, reads=reads)
 
                 if rdata.is_empty():
                     # work around for https://github.com/pytorch/pytorch/issues/158719
@@ -707,7 +793,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 step_forecast_dt = base_idx + (self.time_step * timestep_idx) // self.step_timedelta
 
                 rdata = collect_datasources(
-                    stream_ds, step_forecast_dt, "target", self.rng, with_values
+                    stream_ds, step_forecast_dt, "target", self.rng, with_values, reads
                 )
 
                 if rdata.is_empty():
@@ -726,6 +812,67 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 output_data += [rdata]
 
         return (input_data, output_data)
+
+    def _data_window_idxs(self, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+        """The source and the target windows that _get_data_windows reads"""
+        source_idxs, target_idxs = [], []
+        if not is_stream_diagnostic(stream_ds[0].stream_info, self._stage):
+            source_idxs = list(range(base_idx - num_steps_input_max + 1, base_idx + 1))
+        if not is_stream_forcing(stream_ds[0].stream_info, self._stage):
+            num_output_steps = self._get_output_length(num_forecast_steps)
+            for timestep_idx in range(self.output_offset, num_output_steps):
+                target_idxs += [base_idx + (self.time_step * timestep_idx) // self.step_timedelta]
+        return source_idxs, target_idxs
+
+    def _submit_reads(self, pool, base_idx, num_forecast_steps, num_steps_input_max, stream_ds):
+        """The reads of _get_data_windows for stream_ds, submitted to pool in the same order, by
+        (id(reader), type, idx). They draw no random numbers: get_source, get_target,
+        get_target_points, and for target_subsample_in_reader the reading of get_target_subset
+        (read_target_subset), whose draw stays in place. With stream_read_ahead_first_window only
+        the first window, for less memory; the others are read in place."""
+        source_idxs, target_idxs = self._data_window_idxs(
+            base_idx, num_forecast_steps, num_steps_input_max, stream_ds
+        )
+        if self.stream_read_ahead_first_window:
+            # a prefix of each reader's reads, so their order stays
+            source_idxs, target_idxs = (
+                (source_idxs[:1], []) if source_idxs else ([], target_idxs[:1])
+            )
+        with_values = self.mode_cfg.get("with_targets", True)
+        reads = {}
+        for type, idxs in (("source", source_idxs), ("target", target_idxs)):
+            for idx in idxs:
+                for ds in stream_ds:
+                    args = (idx,)
+                    if type == "source":
+                        get_reader_data = ds.get_source
+                    elif with_values and ds.target_subsample_in_reader:
+                        get_reader_data = ds.read_target_subset
+                        args = (idx, ds.stream_info.get("max_num_targets", -1))
+                    else:
+                        get_reader_data = ds.get_target if with_values else ds.get_target_points
+                    # a window read twice is read ahead once, the second time in place
+                    if (id(ds), type, idx) not in reads:
+                        reads[(id(ds), type, idx)] = pool.submit(get_reader_data, *args)
+        return reads
+
+    def _streams_reads_ahead(self, base_idx, num_forecast_steps, num_steps_input_max):
+        """For each stream, the reads of its windows done ahead (None: _get_data_windows reads
+        them). With stream_read_ahead, the reads of the next stream go to a thread when a stream is
+        yielded, so they run while it is read, tokenized and built; the random draws and their
+        order stay as they are. Teacher windows (teacher_time_offset) are read in place."""
+        streams = [stream.readers for stream in self.streams_datasets.values()]
+        if not self.stream_read_ahead or self.teacher_time_offset > 0 or not streams:
+            yield from [None] * len(streams)
+            return
+        args = (base_idx, num_forecast_steps, num_steps_input_max)
+        with ThreadPoolExecutor(1) as pool:
+            reads = None
+            for readers in streams[1:]:
+                ahead = self._submit_reads(pool, *args, readers)
+                yield reads
+                reads = ahead
+            yield reads
 
     def _get_source_target_masks(self, training_mode):
         """
@@ -828,25 +975,28 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             for sample in batch.source_samples.samples + batch.target_samples.samples:
                 sample.update_sample_meta_info({"timestamp": timestamp})
 
+        # max number of input steps
+        input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
+        assert input_steps.min() == input_steps.max(), (
+            "Number of input steps has to be constant across configs."
+        )
+        assert input_steps.min(), "Number of input steps has to be greater than zero."
+        i_max = input_steps.max().item()
+
         # for all streams
-        for stream_name, stream_ds in self.streams_datasets.items():
+        streams_reads = self._streams_reads_ahead(idx, num_forecast_steps, i_max)
+        for (stream_name, stream_ds), reads in zip(
+            self.streams_datasets.items(), streams_reads, strict=True
+        ):
             stream_info = self.streams[stream_name]
             # source to target mapping is identical for all streams, see above
             (target_masks, source_masks, _) = masks_streams[stream_name]
 
-            # max number of input steps
-            input_steps = np.array([sc.get("num_steps_input", 1) for _, sc in source_cfgs.items()])
-            assert input_steps.min() == input_steps.max(), (
-                "Number of input steps has to be constant across configs."
-            )
-            assert input_steps.min(), "Number of input steps has to be greater than zero."
-
             # input_data and output_data is conceptually consecutive but differs
             # in source and target channels; overlap in one window when self.output_offset=0
-            i_max = input_steps.max().item()
             with io_timer(stream_name, "get data windows (read + preprocess)"):
                 (input_data, output_data) = self._get_data_windows(
-                    idx, num_forecast_steps, i_max, stream_ds.readers
+                    idx, num_forecast_steps, i_max, stream_ds.readers, reads
                 )
 
             # When teacher_time_offset > 0, load a separate set of data windows
@@ -983,7 +1133,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 idx: TIndex = perms[idx_raw % perms.shape[0]]
                 idx_raw += 1
 
-                with io_timer("batch", "get batch"):
+                with io_timer("batch", "get batch"), gc_paused(self.get_batch_gc_pause):
                     batch = self._get_batch(idx, num_forecast_steps)
 
                 # ensure the batch is valid, i.e. not completely empty and no NaN values

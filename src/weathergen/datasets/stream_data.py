@@ -7,6 +7,8 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+from concurrent.futures import ThreadPoolExecutor
+
 import astropy_healpix as hp
 import numpy as np
 import torch
@@ -17,6 +19,28 @@ from weathergen.train.utils import TRAIN, Stage
 
 # value of NaN entries of the source tokens
 SOURCE_MASK_VALUE = 0.0
+
+# the ranges of the threaded cast start at multiples of this many elements, so each element takes
+# the kernel path (vector loop or scalar tail) it takes in one call
+CAST_RANGE_ELEMENTS = 4096
+
+
+def _cast_ranges(num_elements: int, num_threads: int) -> tuple[list[int], list[int]]:
+    """Starts and ends of at most num_threads ranges that cover the elements, each starting at a
+    multiple of CAST_RANGE_ELEMENTS"""
+    step = max(1, -(-num_elements // (num_threads * CAST_RANGE_ELEMENTS))) * CAST_RANGE_ELEMENTS
+    bounds = list(range(0, num_elements, step)) + [num_elements]
+    return bounds[:-1], bounds[1:]
+
+
+def _cast_threads(tensor: torch.Tensor, dtype: torch.dtype, num_threads: int) -> torch.Tensor:
+    """``tensor.to(dtype)`` of a contiguous tensor on num_threads ranges of its elements at once
+    (torch ops release the GIL)"""
+    out = torch.empty(tensor.shape, dtype=dtype)
+    src, dst = tensor.view(-1), out.view(-1)
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(lambda a, b: dst[a:b].copy_(src[a:b]), *_cast_ranges(len(src), num_threads)))
+    return out
 
 
 def _pin_tensor(tensor: torch.Tensor) -> torch.Tensor:
@@ -63,6 +87,9 @@ class StreamData:
         output_steps: int,
         healpix_cells: int,
         source_dtype: torch.dtype | None = None,
+        source_cast_threads: int = 0,
+        target_coords_dtype: torch.dtype | None = None,
+        target_nan_first_value: bool = False,
     ) -> None:
         """
         StreamData object
@@ -81,6 +108,15 @@ class StreamData:
         source_dtype : torch.dtype | None
             If given, the source tokens are converted to it when they are added, i.e. in the
             data loader worker. None keeps them as produced by the tokenizer.
+        source_cast_threads : int
+            With more than one (and one torch thread), the conversion runs on this many threads
+            (`source_cast_threads`)
+        target_coords_dtype : torch.dtype | None
+            If given, the target coordinates are converted to it when they are added. None keeps
+            them as produced by the tokenizer.
+        target_nan_first_value : bool
+            target_nan answers False from a first value that is not NaN, without concatenating
+            the target tokens (`target_nan_first_value`)
 
         Returns
         -------
@@ -89,6 +125,9 @@ class StreamData:
 
         self.mask_value = SOURCE_MASK_VALUE
         self.source_dtype = source_dtype
+        self.source_cast_threads = source_cast_threads
+        self.target_coords_dtype = target_coords_dtype
+        self.target_nan_first_value = target_nan_first_value
 
         self.input_steps = input_steps
         self.output_steps = output_steps
@@ -252,7 +291,15 @@ class StreamData:
         # after the NaN masking, so the values equal those of a cast on the GPU; the tokens are
         # then smaller in shared memory, in host memory and in the host-to-device copy
         if self.source_dtype is not None:
-            self.source_tokens_cells[step] = self.source_tokens_cells[step].to(self.source_dtype)
+            tokens = self.source_tokens_cells[step]
+            if (
+                self.source_cast_threads > 1
+                and torch.get_num_threads() == 1
+                and tokens.dtype != self.source_dtype
+                and tokens.is_contiguous()
+            ):
+                tokens = _cast_threads(tokens, self.source_dtype, self.source_cast_threads)
+            self.source_tokens_cells[step] = tokens.to(self.source_dtype)
 
         self.source_is_spoof[step] = is_spoof
 
@@ -386,6 +433,8 @@ class StreamData:
         None
         """
 
+        if self.target_coords_dtype is not None:
+            target_coords = target_coords.to(self.target_coords_dtype)
         self.target_coords[fstep] = target_coords
         self.target_coords_lens[fstep] = target_coords_per_cell
 
@@ -449,6 +498,10 @@ class StreamData:
             True if target is empty for stream, else False
         """
 
+        if self.target_nan_first_value and any(
+            t.numel() > 0 and not torch.isnan(t[(0,) * t.dim()]) for t in self.target_tokens
+        ):
+            return torch.tensor(False)
         is_nan = torch.isnan(torch.cat(self.target_tokens))
         return is_nan.all() if len(is_nan) > 0 else False
 

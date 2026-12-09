@@ -8,6 +8,7 @@
 # nor does it submit to any jurisdiction.
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import override
 
@@ -21,11 +22,13 @@ from numpy.typing import NDArray
 
 from weathergen.common.config import timedelta_to_str
 from weathergen.datasets.data_reader_base import (
+    DataReaderBase,
     DataReaderTimestep,
     ReaderData,
     TimeWindowHandler,
     TIndex,
     check_reader_data,
+    shuffle_idxs,
 )
 from weathergen.train.utils import Stage
 from weathergen.utils.io_timing import io_timer
@@ -53,6 +56,69 @@ def _take_var_axis(
         return selected.transpose(1, 2).contiguous().reshape(n_time * n_grid, n_sel).numpy()
     selected = arr[:, np.asanyarray(var_idx, dtype=np.intp), :]
     return np.ascontiguousarray(selected.transpose(0, 2, 1)).reshape(n_time * n_grid, n_sel)
+
+
+# rows per chunk of _take_rows_chunks: a chunk of the selected variables stays in the cache for
+# the transpose; not a power of two, so its rows do not share cache sets
+_TAKE_CHUNK = 10_000
+
+
+def _take_rows_chunks(arr, g_rows, bounds, var_idxs, outs, num_threads):
+    """The copies of _take_rows, each selected variable alone (np.take reads its row of the cube in
+    order) into a buffer of a chunk of rows that stays in the cache for the transpose. The chunks
+    run on num_threads threads, each with its own buffer: np.take and the copies release the GIL"""
+    var_idxs = [np.asanyarray(v, dtype=np.intp) for v in var_idxs]
+    chunks = [
+        (t, a, min(a + _TAKE_CHUNK, bounds[t + 1]))
+        for t in range(len(bounds) - 1)
+        for a in range(bounds[t], bounds[t + 1], _TAKE_CHUNK)
+    ]
+
+    def take(chunks):
+        buf = np.empty((max(map(len, var_idxs), default=0), _TAKE_CHUNK), dtype=arr.dtype)
+        for t, a, b in chunks:
+            for out, v in zip(outs, var_idxs, strict=True):
+                block = buf[: len(v), : b - a]
+                for k, var in enumerate(v):
+                    # g_rows are in range: mode="clip" only skips the buffer of mode="raise"
+                    np.take(arr[t, var], g_rows[a:b], out=block[k], mode="clip")
+                out[a:b] = block.T
+
+    if num_threads == 1:
+        take(chunks)
+        return
+    with ThreadPoolExecutor(num_threads) as pool:
+        list(pool.map(take, [chunks[i::num_threads] for i in range(num_threads)]))
+
+
+def _take_rows(
+    arr: NDArray[np.float32], rows: NDArray[np.int64], var_idxs: list, num_threads: int = 0
+) -> list[NDArray[np.float32]]:
+    """``[_take_var_axis(arr, v)[rows] for v in var_idxs]`` for a (time, var, grid) cube without
+    copying every row first: the same arrays. ``rows`` index the time-major (time, grid) points.
+    With num_threads > 0 (target_subset_take_threads) _take_rows_chunks makes the copies."""
+    n_time, _, n_grid = arr.shape
+    order = None
+    if len(rows) > 1 and np.any(rows[1:] < rows[:-1]):
+        order = np.argsort(rows, kind="stable")
+        rows = rows[order]
+    t_rows, g_rows = np.divmod(rows, n_grid)
+    bounds = np.searchsorted(t_rows, np.arange(n_time + 1))
+    outs = [np.empty((len(rows), len(v)), dtype=arr.dtype) for v in var_idxs]
+    if num_threads > 0:
+        _take_rows_chunks(arr, g_rows, bounds, var_idxs, outs, num_threads)
+    else:
+        for t in range(n_time):
+            start, end = bounds[t], bounds[t + 1]
+            if start < end:
+                block = np.take(arr[t], g_rows[start:end], axis=1)
+                for out, v in zip(outs, var_idxs, strict=True):
+                    out[start:end] = block[np.asanyarray(v, dtype=np.intp)].T
+    if order is not None:
+        for i, out in enumerate(outs):
+            outs[i] = np.empty_like(out)
+            outs[i][order] = out
+    return outs
 
 
 def _repeat_latlon(
@@ -212,8 +278,39 @@ class DataReaderAnemoi(DataReaderTimestep):
     def length(self) -> int:
         return self.len
 
+    def _subset_while_reading(self, idx: TIndex, num_subset: int) -> bool:
+        # not for subclasses that read differently, nor for subsets that keep every row (copying
+        # all of them here is slower than the default read)
+        return (
+            type(self)._get is DataReaderAnemoi._get
+            and type(self).get_target is DataReaderBase.get_target
+            and self.ds is not None
+            and 0 <= num_subset < len(self._get_dataset_idxs(idx)[0]) * len(self._latlon)
+        )
+
     @override
-    def _get(self, idx: TIndex, channels_idx: list[int]) -> ReaderData:
+    def get_target_subset(
+        self, idx: TIndex, rng, shuffle: bool, num_subset: int, read=None
+    ) -> ReaderData:
+        if not self._subset_while_reading(idx, num_subset):
+            return super().get_target_subset(idx, rng, shuffle, num_subset, read)
+        with io_timer(self.stream_info["name"], "reader get_target"):
+            return self._get(idx, self.target_idx, subset=(rng, shuffle, num_subset), read=read)
+
+    @override
+    def read_target_subset(self, idx: TIndex, num_subset: int):
+        if not self._subset_while_reading(idx, num_subset):
+            return super().read_target_subset(idx, num_subset)
+        t_idxs = self._get_dataset_idxs(idx)[0]
+        return self._read_window(t_idxs[0], t_idxs[-1] + 1)
+
+    def _read_window(self, didx_start, didx_end) -> NDArray[np.float32]:
+        # (time, var, ensemble, grid) → (time, var, grid). Already float32 on disk.
+        with io_timer(self.stream_info["name"], "anemoi _get : read data"):
+            return np.asarray(self.ds[didx_start:didx_end][:, :, 0], dtype=np.float32)
+
+    @override
+    def _get(self, idx: TIndex, channels_idx: list[int], subset=None, read=None) -> ReaderData:
         """
         Get data for window (for either source or target, through public interface)
 
@@ -223,6 +320,9 @@ class DataReaderAnemoi(DataReaderTimestep):
             Index of temporal window
         channels_idx : np.array
             Selection of channels
+        subset : (rng, shuffle, num_subset) of ReaderData.shuffle
+            Keep only the rows it keeps, with the same draw, before the copies (get_target_subset)
+        read : future of _read_window, run ahead (read_target_subset)
 
         Returns
         -------
@@ -247,9 +347,7 @@ class DataReaderAnemoi(DataReaderTimestep):
         # sampling is required here
         sname = self.stream_info["name"]
         try:
-            # (time, var, ensemble, grid) → (time, var, grid). Already float32 on disk.
-            with io_timer(sname, "anemoi _get : read data"):
-                cube = np.asarray(self.ds[didx_start:didx_end][:, :, 0], dtype=np.float32)
+            cube = self._read_window(didx_start, didx_end) if read is None else read.result()
         except MissingDateError as e:
             _logger.debug(f"Date not present in anemoi dataset: {str(e)}. Skipping.")
             return ReaderData.empty(
@@ -257,13 +355,22 @@ class DataReaderAnemoi(DataReaderTimestep):
             )
 
         with io_timer(sname, "anemoi _get : select channels + coords"):
-            geoinfos = _take_var_axis(cube, self.geoinfo_idx, self.reader_torch_ops)
-            data = _take_var_axis(cube, channels_idx, self.reader_torch_ops)
-            coords = np.tile(self._latlon, (len(t_idxs), 1))
+            n_grid = len(self._latlon)
+            if subset is not None and cube.shape[0] == len(t_idxs) and cube.shape[2] == n_grid:
+                rows = shuffle_idxs(*subset, len(t_idxs) * n_grid)
+                geoinfos, data = _take_rows(
+                    cube, rows, [self.geoinfo_idx, channels_idx], self.target_subset_take_threads
+                )
+                coords = self._latlon[rows % n_grid]
+                datetimes = self.ds.dates[didx_start:didx_end][rows // n_grid]
+            else:
+                geoinfos = _take_var_axis(cube, self.geoinfo_idx, self.reader_torch_ops)
+                data = _take_var_axis(cube, channels_idx, self.reader_torch_ops)
+                coords = np.tile(self._latlon, (len(t_idxs), 1))
 
-            # date time matching #data points of data
-            # Assuming a fixed frequency for the dataset
-            datetimes = np.repeat(self.ds.dates[didx_start:didx_end], len(data) // len(t_idxs))
+                # date time matching #data points of data
+                # Assuming a fixed frequency for the dataset
+                datetimes = np.repeat(self.ds.dates[didx_start:didx_end], len(data) // len(t_idxs))
 
         rd = ReaderData(
             coords=coords,
