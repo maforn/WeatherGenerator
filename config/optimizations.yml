@@ -89,6 +89,31 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: obs streams read only the rows of the time window when they come first in the
+# block (time-ordered streams; the block ends with the rows at the window end); same arrays. With
+# skip_all_valid_filter_copy the time mask then copies nothing
+obs_read_window_rows: True
+
+# data loader: obs streams split the columns of the read block with np.take, which gives the same
+# arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
+obs_columns_take: True
+
+# data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
+# one thread)
+loader_worker_num_threads: 4
+
+# data loader: normalize the geoinfos of all channels at once, in place, when they and their
+# statistics have the same dtype (same values as the loop over channels)
+normalize_geoinfos_in_place: True
+
+# data loader: the ERA5 variable selection and the in-place normalization of the readers run as
+# torch ops, on the torch threads of the worker (loader_worker_num_threads); same values
+reader_torch_ops: True
+
+# data loader: with obs_columns_take, split the columns on this many threads in each worker, each on
+# a range of rows; same arrays
+obs_columns_take_threads: 4
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
@@ -103,6 +128,10 @@ skip_train_inverse_indices: True
 # data loader: the source tokens of a stream are written into one tensor with one gather and NaN
 # masked there, instead of a gather per field, a split into tokens and a stack (same tokens)
 source_direct_build: True
+
+# data loader (with source_direct_build): NaN masking of those tokens with one torch.nan_to_num_
+# pass instead of a boolean-mask assignment (same values)
+source_nan_to_num: True
 
 # EMA weights in pinned CPU memory
 # requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
@@ -150,3 +179,19 @@ fsdp_shard_embeds_bf16: True
 # its gathered weights and full gradients are freed earlier, same gradients
 # requires: fsdp_shard_embeds
 fsdp_shard_embeds_early_reduce: True
+
+# data loader: order the points of each healpix cell (hpy_cell_splits) with one stable sort of
+# one uint64 key instead of np.lexsort of two keys; same order, about twice as fast
+hpy_sort_key: True
+
+# data loader: compute the healpix cell ids of the points (hpy_cell_splits) on this many threads
+# in each worker, on chunks of the points; same cell ids
+hpy_ang2pix_threads: 4
+
+# data loader: with hpy_sort_key, sort the points on this many threads in each worker, each on
+# whole cells after a radix sort by cell; same order
+hpy_sort_threads: 4
+
+# data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
+# the only field the tokenization reads, and with one time step no mask at all; same tokens
+tokenize_spacetime_coords_only: True

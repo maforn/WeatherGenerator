@@ -9,6 +9,7 @@
 
 import datetime
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import override
 
@@ -28,23 +29,52 @@ from weathergen.utils.io_timing import io_timer
 _logger = logging.getLogger(__name__)
 
 
+def _take_columns_threads(block: npt.NDArray, idx, num_threads: int) -> npt.NDArray:
+    """np.take(block, idx, axis=1) on num_threads ranges of rows at once (it releases the GIL)"""
+    # the IndexError of np.take for a bad column, and no negative columns for mode="clip"
+    idx = np.arange(block.shape[1])[idx]
+    out = np.empty((block.shape[0], len(idx)), dtype=block.dtype)
+    bounds = np.linspace(0, block.shape[0], num_threads + 1).astype(int).tolist()
+    with ThreadPoolExecutor(num_threads) as pool:
+        # mode="clip" writes into out directly (mode="raise" goes through a buffer)
+        list(
+            pool.map(
+                lambda a, b: np.take(block[a:b], idx, axis=1, out=out[a:b], mode="clip"),
+                bounds[:-1],
+                bounds[1:],
+            )
+        )
+    return out
+
+
 def _columns_from_block(
     block: npt.NDArray,
     coords_idx: list[int] | npt.NDArray,
     geoinfo_idx: list[int] | npt.NDArray,
     channels_idx: list[int] | npt.NDArray,
+    take: bool = False,
+    take_threads: int = 0,
 ) -> tuple[npt.NDArray, npt.NDArray, npt.NDArray]:
     """Split a dense (rows, cols) obs block into coords / geoinfos / data.
 
     Matches three ``oindex[rows, cols]`` calls. Obs zarrs store every column in
     one chunk, so those three calls decompress the same rows three times.
+    With take (obs_columns_take), np.take gives the same arrays in row-major order, as oindex
+    does; block[:, idx] gives them in column-major order and is about 3x slower.
+    With take_threads > 1 (obs_columns_take_threads), np.take runs on that many threads.
     """
-    coords = block[:, coords_idx]
+
+    def select(idx):
+        if take and take_threads > 1:
+            return _take_columns_threads(block, idx, take_threads)
+        return np.take(block, idx, axis=1) if take else block[:, idx]
+
+    coords = select(coords_idx)
     if len(geoinfo_idx) > 0:
-        geoinfos = block[:, geoinfo_idx]
+        geoinfos = select(geoinfo_idx)
     else:
         geoinfos = np.zeros((block.shape[0], 0), dtype=np.float32)
-    data = block[:, channels_idx]
+    data = select(channels_idx)
     return coords, geoinfos, data
 
 
@@ -299,23 +329,41 @@ class DataReaderObs(DataReaderBase):
 
         start_row = self.indices_start[idx]
         end_row = self.indices_end[idx]
+        sname = self.stream_info["name"]
+        t_win = self.time_window_handler.window(idx)
+
+        datetimes = None
+        if self.obs_read_window_rows:
+            # the dates first: when the rows in the window come first (time-ordered streams),
+            # only those rows are read, and the time mask below keeps all of them
+            with io_timer(sname, "obs _get : read dates"):
+                datetimes = self.dt[start_row:end_row][:, 0]
+            in_window = np.logical_and(datetimes >= t_win.start, datetimes < t_win.end)
+            num_rows = int(in_window.sum())
+            if in_window[:num_rows].all():
+                end_row = start_row + num_rows
+                datetimes = datetimes[:num_rows]
 
         # One row slice: chunks are (nrows, all_columns), so three oindex calls
         # would decompress the same chunks three times. Values match oindex.
-        sname = self.stream_info["name"]
         with io_timer(sname, "obs _get : read block"):
             block = np.asarray(self.data[start_row:end_row])
         with io_timer(sname, "obs _get : split columns"):
             coords, geoinfos, data = _columns_from_block(
-                block, self.coords_idx, self.geoinfo_idx, channels_idx
+                block,
+                self.coords_idx,
+                self.geoinfo_idx,
+                channels_idx,
+                self.obs_columns_take,
+                self.obs_columns_take_threads,
             )
-        with io_timer(sname, "obs _get : read dates"):
-            datetimes = self.dt[start_row:end_row][:, 0]
+        if datetimes is None:
+            with io_timer(sname, "obs _get : read dates"):
+                datetimes = self.dt[start_row:end_row][:, 0]
 
         # indices_start, indices_end above work with [t_start, t_end] and violate
         # our convention [t_start, t_end) where endpoint is excluded
         # compute mask to enforce it
-        t_win = self.time_window_handler.window(idx)
         t_mask = np.logical_and(datetimes >= t_win.start, datetimes < t_win.end)
         if self.skip_all_valid_filter_copy and t_mask.all():
             t_mask = slice(None)  # every row is in the window: views instead of copies

@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 
+from functools import partial
+
 import numpy as np
 import torch
 
@@ -81,6 +83,11 @@ class TokenizerMasking(Tokenizer):
         fast_time_encoding: bool = False,
         skip_train_inverse_indices: bool = False,
         source_direct_build: bool = False,
+        hpy_sort_key: bool = False,
+        hpy_ang2pix_threads: int = 0,
+        source_nan_to_num: bool = False,
+        hpy_sort_threads: int = 0,
+        tokenize_spacetime_coords_only: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -94,6 +101,16 @@ class TokenizerMasking(Tokenizer):
         self.skip_train_inverse_indices = skip_train_inverse_indices
         # source tokens written into one tensor (see tokenize_apply_mask_source_direct)
         self.source_direct_build = source_direct_build
+        # order the points of each healpix cell with one sort of one key (see hpy_cell_splits)
+        self.hpy_sort_key = hpy_sort_key
+        # threads for the healpix cell ids of the points (see hpy_cell_splits), 0: no threads
+        self.hpy_ang2pix_threads = hpy_ang2pix_threads
+        # NaN masking of those tokens with torch.nan_to_num_ (see tokenize_apply_mask_source_direct)
+        self.source_nan_to_num = source_nan_to_num
+        # threads for the key sort of hpy_sort_key (see hpy_cell_splits), 0: no threads
+        self.hpy_sort_threads = hpy_sort_threads
+        # tokenize_spacetime keeps only the coordinates of each time step
+        self.tokenize_spacetime_coords_only = tokenize_spacetime_coords_only
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -113,6 +130,8 @@ class TokenizerMasking(Tokenizer):
 
         tok_spacetime = stream_info.get("tokenize_spacetime", False)
         tok = tokenize_spacetime if tok_spacetime else tokenize_space
+        if tok_spacetime and self.tokenize_spacetime_coords_only:
+            tok = partial(tokenize_spacetime, coords_only=True)
         hl = self.healpix_level
         token_size = stream_info["token_size"]
 
@@ -124,7 +143,13 @@ class TokenizerMasking(Tokenizer):
                 continue
             # tokenize data
             idxs_cells, idxs_cells_lens = tok(
-                readerdata_to_torch(rdata), token_size, hl, pad_tokens
+                readerdata_to_torch(rdata),
+                token_size,
+                hl,
+                pad_tokens,
+                sort_key=self.hpy_sort_key,
+                ang2pix_threads=self.hpy_ang2pix_threads,
+                sort_threads=self.hpy_sort_threads,
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 
@@ -216,6 +241,7 @@ class TokenizerMasking(Tokenizer):
                 self.encode_times_source,
                 SOURCE_MASK_VALUE,
                 counts_bincount=self.masked_counts_bincount,
+                nan_to_num=self.source_nan_to_num,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(

@@ -64,6 +64,13 @@ def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
     return get_dtype(cf.mixed_precision_dtype)
 
 
+def set_loader_worker_threads(num_threads: int) -> None:
+    """In a loader worker, run torch ops on num_threads threads (PyTorch starts every worker with
+    one); 0, or outside a worker, changes nothing (loader_worker_num_threads)"""
+    if num_threads > 0 and torch.utils.data.get_worker_info() is not None:
+        torch.set_num_threads(num_threads)
+
+
 def collect_datasources(
     stream_datasets: list, idx: int, type: str, rng, with_values: bool = True
 ) -> IOReaderData:
@@ -126,6 +133,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.mask_value = 0.0
         self.source_dtype = get_source_tokens_dtype(cf)
         self.release_yielded_batch = cf.get("release_yielded_batch", False)
+        self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -143,6 +151,11 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             fast_time_encoding=cf.get("fast_time_encoding", False),
             skip_train_inverse_indices=cf.get("skip_train_inverse_indices", False),
             source_direct_build=cf.get("source_direct_build", False),
+            hpy_sort_key=cf.get("hpy_sort_key", False),
+            hpy_ang2pix_threads=cf.get("hpy_ang2pix_threads", 0),
+            source_nan_to_num=cf.get("source_nan_to_num", False),
+            hpy_sort_threads=cf.get("hpy_sort_threads", 0),
+            tokenize_spacetime_coords_only=cf.get("tokenize_spacetime_coords_only", False),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
@@ -315,6 +328,11 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 with io_timer(stream_name, f"reader construction ({ds_type})"):
                     ds = dataset(filename=filename, **kwargs)
                 ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
+                ds.obs_read_window_rows = cf.get("obs_read_window_rows", False)
+                ds.obs_columns_take = cf.get("obs_columns_take", False)
+                ds.normalize_geoinfos_in_place = cf.get("normalize_geoinfos_in_place", False)
+                ds.reader_torch_ops = cf.get("reader_torch_ops", False)
+                ds.obs_columns_take_threads = cf.get("obs_columns_take_threads", 0)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
@@ -943,6 +961,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         Return :
             batch of data
         """
+        set_loader_worker_threads(self.loader_worker_num_threads)
         iter_start, iter_end = self.worker_workset()
         logger.info(f"iter_start={iter_start}, iter_end={iter_end}, len={self.len}")
 

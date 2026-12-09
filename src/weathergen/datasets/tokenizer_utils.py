@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
 import pandas as pd
 import torch
@@ -136,13 +138,61 @@ def encode_times_target(times, time_win) -> torch.tensor:
     return time_tensor + 0.5
 
 
-def hpy_cell_splits(coords: torch.tensor, hl: int):
+def _lexsort_cell_theta(thetas: np.typing.NDArray, cells: np.typing.NDArray) -> np.typing.NDArray:
+    """``np.lexsort((thetas, cells))`` for float32 thetas and cells below 2**32 (hl <= 14): one
+    stable argsort of one uint64 key, the cell in the high bits and the bits of theta, made
+    order-preserving, in the low bits (``+ 0`` turns -0.0, equal to 0.0 for lexsort, into 0.0).
+    NaN coordinates give cell -1, which the bincount of hpy_cell_splits rejects either way.
+    """
+    bits = (thetas + np.float32(0)).view(np.uint32)
+    bits = np.where(bits >> 31, ~bits, bits | np.uint32(0x80000000))
+    return np.argsort((cells.astype(np.uint64) << np.uint64(32)) | bits, kind="stable")
+
+
+def _lexsort_cell_theta_threads(thetas, cells, num_threads):
+    """``_lexsort_cell_theta`` on ``num_threads`` ranges of whole cells at once, for cells below
+    2**16 (hl <= 6). A stable radix sort by cell comes first, so each range keeps the points of
+    its cells in their order and the order is the same; the sorts release the GIL."""
+    keys = cells.astype(np.uint16)
+    by_cell = np.argsort(keys, kind="stable")
+    thetas, cells, keys = thetas[by_cell], cells[by_cell], keys[by_cell]
+    # cut at the first point of the cells that hold the 1/n, 2/n, ... quantiles of the points
+    cuts = np.searchsorted(keys, keys[np.arange(1, num_threads) * len(keys) // num_threads])
+    bounds = [0, *cuts.tolist(), len(keys)]
+    with ThreadPoolExecutor(num_threads) as pool:
+        parts = pool.map(
+            lambda a, b: _lexsort_cell_theta(thetas[a:b], cells[a:b]) + a, bounds[:-1], bounds[1:]
+        )
+        return by_cell[np.concatenate(list(parts))]
+
+
+def _ang2pix_threads(nside, thetas, phis, num_threads):
+    """``ang2pix(nside, thetas, phis, nest=True)`` on ``num_threads`` chunks at once. The ufunc
+    works per point and releases the GIL, so the cell ids are the same."""
+    bounds = np.linspace(0, len(thetas), num_threads + 1).astype(int)
+    with ThreadPoolExecutor(num_threads) as pool:
+        parts = pool.map(
+            lambda a, b: ang2pix(nside, thetas[a:b], phis[a:b], nest=True), bounds[:-1], bounds[1:]
+        )
+        return np.concatenate(list(parts))
+
+
+def hpy_cell_splits(
+    coords: torch.tensor,
+    hl: int,
+    sort_key: bool = False,
+    ang2pix_threads: int = 0,
+    sort_threads: int = 0,
+):
     """Compute nest HEALPix cell ids and a packed point order for level ``hl``.
 
     One ``np.lexsort((theta, cell_id))`` groups points by cell and orders them
     by theta within each cell. That matches a stable sort by cell and then a
     stable sort by theta per cell, because ``lexsort`` is stable and uses the
-    last key as the primary one.
+    last key as the primary one. ``sort_key`` gives the same order with one sort of one key
+    (_lexsort_cell_theta), about twice as fast. With ``ang2pix_threads`` > 1 the cell ids are
+    computed on that many threads (_ang2pix_threads). With ``sort_key`` and ``sort_threads`` > 1
+    the key sort runs on that many threads (_lexsort_cell_theta_threads).
 
     Returns
       idxs_ord : indices into thetas,phis,posr3, grouped by ascending healpix cell and
@@ -151,17 +201,33 @@ def hpy_cell_splits(coords: torch.tensor, hl: int):
         np.split(idxs_ord, np.cumsum(counts)) recovers the per cell indices
     """
     thetas, phis = theta_phi_to_standard_coords(coords)
-    hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
+    if ang2pix_threads > 1:
+        hpy_idxs = _ang2pix_threads(2**hl, thetas, phis, ang2pix_threads)
+    else:
+        hpy_idxs = ang2pix(2**hl, thetas, phis, nest=True)
 
     thetas_np = thetas.numpy() if isinstance(thetas, torch.Tensor) else np.asarray(thetas)
-    idxs_ord = np.lexsort((thetas_np, hpy_idxs))
+    if sort_key and thetas_np.dtype == np.float32:
+        if sort_threads > 1 and len(thetas_np) > 0 and 12 * 4**hl <= 2**16:
+            idxs_ord = _lexsort_cell_theta_threads(thetas_np, hpy_idxs, sort_threads)
+        else:
+            idxs_ord = _lexsort_cell_theta(thetas_np, hpy_idxs)
+    else:
+        idxs_ord = np.lexsort((thetas_np, hpy_idxs))
     counts = np.bincount(hpy_idxs, minlength=12 * 4**hl)
 
     return idxs_ord, counts
 
 
 def hpy_splits(
-    coords: torch.Tensor, hl: int, token_size: int, pad_tokens: bool, offset_step: int = 0
+    coords: torch.Tensor,
+    hl: int,
+    token_size: int,
+    pad_tokens: bool,
+    offset_step: int = 0,
+    sort_key: bool = False,
+    ang2pix_threads: int = 0,
+    sort_threads: int = 0,
 ) -> tuple[list[list[torch.Tensor]], list[list[int]]]:
     """Group points into nest HEALPix cells and split each cell into tokens.
 
@@ -181,7 +247,7 @@ def hpy_splits(
     """
 
     # TODO: split by hierarchically traversing healpix scheme
-    idxs_ord_flat, counts = hpy_cell_splits(coords, hl)
+    idxs_ord_flat, counts = hpy_cell_splits(coords, hl, sort_key, ang2pix_threads, sort_threads)
 
     num_cells = len(counts)
     if len(idxs_ord_flat) == 0:
@@ -234,11 +300,23 @@ def tokenize_space(
     hl,
     pad_tokens=True,
     offset_step=0,
+    sort_key=False,
+    ang2pix_threads=0,
+    sort_threads=0,
 ):
     """Process one window into tokens"""
 
     # idx_ord_lens is length is number of tokens per healpix cell
-    idxs_ord, idxs_ord_lens = hpy_splits(rdata.coords, hl, token_size, pad_tokens, offset_step)
+    idxs_ord, idxs_ord_lens = hpy_splits(
+        rdata.coords,
+        hl,
+        token_size,
+        pad_tokens,
+        offset_step,
+        sort_key,
+        ang2pix_threads,
+        sort_threads,
+    )
 
     return idxs_ord, idxs_ord_lens
 
@@ -248,9 +326,14 @@ def tokenize_spacetime(
     token_size,
     hl,
     pad_tokens=True,
+    sort_key=False,
+    ang2pix_threads=0,
+    sort_threads=0,
+    coords_only=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
-    separately
+    separately. With ``coords_only`` each time step keeps only its coordinates, the only field
+    tokenize_space reads (no copies of the geoinfos and data), and one time step no mask at all.
     """
 
     num_healpix_cells = 12 * 4**hl
@@ -262,12 +345,25 @@ def tokenize_spacetime(
     for _, t in enumerate(t_unique):
         # data for current time step
         mask = t == rdata.datetimes
-        # datapoints without values have no data rows
-        data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
-        rdata_cur = IOReaderData(
-            rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
+        if coords_only:
+            coords_cur = rdata.coords if len(t_unique) == 1 else rdata.coords[mask]
+            rdata_cur = IOReaderData(coords_cur, None, None, None)
+        else:
+            # datapoints without values have no data rows
+            data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
+            rdata_cur = IOReaderData(
+                rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
+            )
+        idxs_cur, idxs_cur_lens = tokenize_space(
+            rdata_cur,
+            token_size,
+            hl,
+            pad_tokens,
+            offset_step,
+            sort_key,
+            ang2pix_threads,
+            sort_threads,
         )
-        idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
 
         # collect data for all time steps
         idxs_cells = [t + tc for t, tc in zip(idxs_cells, idxs_cur, strict=True)]
@@ -393,6 +489,7 @@ def tokenize_apply_mask_source_direct(
     enc_time,
     mask_value: float,
     counts_bincount=False,
+    nan_to_num=False,
 ):
     """
     tokenize_apply_mask_source with the tokens written into one tensor
@@ -485,7 +582,11 @@ def tokenize_apply_mask_source_direct(
     rows[:, coords_cols] = 0.0
     rows[1:, 3 + num_times : 3 + num_times + num_geo] = rdata.geoinfos
     rows[1:, 3 + num_times + num_geo :] = rdata.data
-    rows[torch.isnan(rows)] = mask_value
+    if nan_to_num:
+        # one pass, same values (infinite values stay)
+        torch.nan_to_num_(rows, nan=mask_value, posinf=float("inf"), neginf=float("-inf"))
+    else:
+        rows[torch.isnan(rows)] = mask_value
     tokens = rows.index_select(0, idxs_data)
     del rows
     tokens[:, coords_cols] = coords_local
