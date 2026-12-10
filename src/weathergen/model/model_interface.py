@@ -546,6 +546,15 @@ def get_model(cf: Config, training_mode: TrainingMode, dataset, overrides):
     targets_coords_size = dataset.get_targets_coords_size()
 
     cf_with_overrides = merge_configs(cf, overrides)
-    return Model(
+    model = Model(
         cf_with_overrides, sources_size, targets_num_channels, targets_coords_size
     ).create()
+
+    if cf_with_overrides.get("layernorm_impl", "torch") == "triton":
+        from weathergen.model.layernorm_triton import use_triton_layernorms
+
+        counts = use_triton_layernorms(model)
+        if is_root():
+            logger.info(f"layernorm_impl=triton: {counts}")
+
+    return model

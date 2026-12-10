@@ -47,6 +47,10 @@ embed_index_copy: True
 # (baddbmm) over the stacked per-channel weights instead of a loop over the channels
 embed_readout_batched: True
 
+# LayerNorms (plain torch.nn.LayerNorm) as multi-row Triton kernels, forward and backward, on
+# CUDA (fast for the small q/k norms); off when missing: "torch", the PyTorch LayerNorm
+layernorm_impl: triton
+
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
