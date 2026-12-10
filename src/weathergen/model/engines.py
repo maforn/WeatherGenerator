@@ -41,11 +41,15 @@ def checkpoint_layers(
     x,
     use_reentrant: bool = False,
     blocks_per_checkpoint: int = 1,
+    nested: bool = False,
     **kwargs,
 ):
     """Run ``layers`` with one activation checkpoint per layer or, with ``per_block``, per
     ``blocks_per_checkpoint`` blocks (a block: an attention layer and the layers up to the next
     one): half as many inputs (or fewer) are saved for the backward pass, with the same math.
+    With ``nested`` (requires ``per_block``) each layer of a block checkpoint is checkpointed
+    again inside it: the block inputs are saved as before, and the backward rebuilds one layer
+    at a time instead of a whole block (one more forward of the layers).
     ``kwargs`` go to every layer, as in the block loops (layers ignore the ones they don't
     take)."""
     attention = (MultiSelfAttentionHead, MultiSelfAttentionHeadLocal, MultiSelfAttentionHeadVarlen)
@@ -57,9 +61,15 @@ def checkpoint_layers(
         if not groups or not per_block or starts_group:
             groups.append([])
         groups[-1].append(layer)
+    run = _run_layers_nested if nested and per_block else _run_layers
     for group in groups:
-        x = checkpoint(_run_layers, group, x, use_reentrant=use_reentrant, **kwargs)
+        x = _checkpoint_group(run, group, x, use_reentrant, **kwargs)
     return x
+
+
+def _in_backward() -> bool:
+    # a forward run inside the backward pass: the recompute of an activation checkpoint
+    return torch._C._current_graph_task_id() != -1
 
 
 def forward_hooks_in_recompute(module: nn.Module) -> None:
@@ -69,7 +79,7 @@ def forward_hooks_in_recompute(module: nn.Module) -> None:
     the parameter dtype) of the modules that are already in their backward from a later call,
     so they would run on sharded weights or with float32 inputs. Setting them back to idle lets
     the recompute run the hooks as the forward did."""
-    if torch._C._current_graph_task_id() == -1:  # not inside a backward pass
+    if not _in_backward():
         return
     for m in module.modules():
         if isinstance(m, FSDPModule):
@@ -78,15 +88,65 @@ def forward_hooks_in_recompute(module: nn.Module) -> None:
                 state._training_state = TrainingState.IDLE
 
 
+def _checkpoint_group(run, group, x, use_reentrant=False, **kwargs):
+    x = checkpoint(run, group, x, use_reentrant=use_reentrant, **kwargs)
+    if _in_backward():
+        # this checkpoint ran inside the recompute of an outer one (fe_checkpoint_per_step,
+        # ae_local_checkpoint_outer, nesting): its activations are discarded and its own
+        # recompute gathers the weights again, so free them now instead of at the end of the
+        # group's backward (otherwise every group of the outer region stays gathered)
+        for layer in group:
+            if isinstance(layer, FSDPModule):
+                layer.reshard()
+    return x
+
+
 def _run_layers(layers, x, **kwargs):
-    # FSDP gathers a module's weights only for its own backward, so a recompute over several
-    # modules has to gather the weights of the others first
-    if len(layers) > 1:
+    # In the backward FSDP2 skips the all-gather in a module's forward hook once the module is
+    # in its backward, relying on the module's pre-backward hook to have gathered the weights.
+    # A recompute can run a module before that hook fires: the other modules of a multi-module
+    # checkpoint, and a module whose backward for a later call (forecast step, local chunk)
+    # already started and that no forward_hooks_in_recompute reset (nested checkpoints without
+    # an outer one): it would run on sharded weights ("got mixed torch.Tensor and DTensor").
+    in_backward = _in_backward()
+    if in_backward:
         for layer in layers:
             if isinstance(layer, FSDPModule):
                 layer.unshard()
     for layer in layers:
-        x = layer(x) if isinstance(layer, torch.nn.LayerNorm) else layer(x, **kwargs)
+        if in_backward and isinstance(layer, FSDPModule):
+            x, layer_kwargs = _cast_inputs_if_hook_skipped(layer, x, kwargs)
+        else:
+            layer_kwargs = kwargs
+        x = layer(x) if isinstance(layer, torch.nn.LayerNorm) else layer(x, **layer_kwargs)
+    return x
+
+
+def _cast_inputs_if_hook_skipped(layer, x, kwargs):
+    # FSDP's pre-forward hook also casts the floating-point inputs to param_dtype
+    # (MixedPrecisionPolicy.cast_forward_inputs). It skips the hook for a module in its backward,
+    # so a recompute would run the module on the uncast inputs (float32 after a float32 norm):
+    # other values and dtypes than in the forward, a CheckpointError. Cast as the hook did.
+    state = layer._get_fsdp_state()
+    policy = state._mp_policy
+    if (
+        state._training_state != TrainingState.PRE_BACKWARD
+        or not policy.cast_forward_inputs
+        or policy.param_dtype is None
+    ):
+        return x, kwargs
+
+    def cast(t):
+        if isinstance(t, torch.Tensor) and t.is_floating_point() and t.dtype != policy.param_dtype:
+            return t.to(policy.param_dtype)
+        return t
+
+    return cast(x), torch.utils._pytree.tree_map(cast, kwargs)
+
+
+def _run_layers_nested(layers, x, **kwargs):
+    for layer in layers:
+        x = _checkpoint_group(_run_layers, [layer], x, **kwargs)
     return x
 
 
@@ -837,6 +897,7 @@ class ForecastingEngine(torch.nn.Module):
                 per_block,
                 tokens,
                 blocks_per_checkpoint=self.cf.get("fe_blocks_per_checkpoint", 1),
+                nested=self.cf.get("fe_checkpoint_nested", False),
                 coords=coords,
                 ada_ln_aux=conditioning,
             )

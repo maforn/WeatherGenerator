@@ -15,6 +15,14 @@ fe_blocks_per_checkpoint: 2
 # step input is kept until the backward (one more forecast-engine forward per step)
 fe_checkpoint_per_step: True
 
+# checkpoint each layer again inside the forecast-engine block checkpoints: the backward
+# rebuilds one layer at a time instead of fe_blocks_per_checkpoint whole blocks (one more
+# forecast-engine forward per step). Pays off where the forecast-engine recompute burst sets
+# the peak (lowres operan, all on: healpix level 7 58.1 -> 41.7 GiB, latent width 4096
+# 15.1 -> 11.6 GiB with fe_blocks_per_checkpoint 3); off by default.
+# requires: checkpoint_per_block
+fe_checkpoint_nested: False
+
 # decoder (PerceiverIOCoordConditioning): project keys/values once per cell, then select each
 # cell's 9 neighbours by index instead of copying them
 decoder_gather_after_kv_projection: True
