@@ -780,6 +780,12 @@ class Trainer(TrainerBase):
 
         apply_fct_to_blocks(self.model, cf.freeze_modules, set_to_eval)
 
+        if cf.get("train_gc_freeze", False):
+            # what is alive now lives for the whole run: the garbage collections of the steps
+            # skip it, so each one walks only the objects made since
+            gc.collect()
+            gc.freeze()
+
         dataset_iter = iter(self.data_loader)
 
         for optimizer in self.optimizers:

@@ -82,6 +82,11 @@ decoder_tc_tokens_in_chunk: True
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
 
+# gc.collect() and gc.freeze() at the start of each epoch, before the data loader starts: the model,
+# optimizer, data sampler and imported modules are no longer walked by each garbage collection (the
+# per-step one above and the automatic ones); frozen objects are never collected
+train_gc_freeze: True
+
 # free the step's target tokens and coordinates, predictions and targets before the backward
 # instead of keeping them through it (Physical target_and_aux_calc only; not on the steps that
 # compute the collapse metrics)
