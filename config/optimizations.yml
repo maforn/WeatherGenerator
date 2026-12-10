@@ -65,6 +65,11 @@ embed_index_copy: True
 # a checkpoint per channel (with any embed_num_chunks); no effect otherwise
 embed_readout_norm_in_checkpoint: True
 
+# stream embedding, 'block' readout: all channels in one LayerNorm and one batched matmul
+# (baddbmm) over the stacked per-channel weights instead of a loop over the channels; its one
+# checkpoint holds the norm too, so it replaces the readout of embed_readout_norm_in_checkpoint
+embed_readout_batched: True
+
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2

@@ -40,6 +40,7 @@ class StreamEmbedTransformer(torch.nn.Module):
         num_chunks=1,
         checkpoint_chunks=False,
         readout_norm_in_checkpoint=False,
+        readout_batched=False,
     ):
         """Constructor
 
@@ -54,6 +55,9 @@ class StreamEmbedTransformer(torch.nn.Module):
                 rebuilds one chunk at a time
         readout_norm_in_checkpoint : with unembed_mode 'block', each channel's final norm runs
                 inside the checkpoint of its unembedding, so the backward recomputes it
+        readout_batched : 'block' readout of all channels in one batched matmul instead of a loop
+                over the channels (same parameters, equal up to rounding); its one checkpoint
+                holds the norm too, so it includes readout_norm_in_checkpoint
         """
 
         super(StreamEmbedTransformer, self).__init__()
@@ -154,6 +158,7 @@ class StreamEmbedTransformer(torch.nn.Module):
             raise ValueError(f"Unknown mode: {mode}")
 
         self.dropout_final = torch.nn.Dropout(self.dropout_final_rate)
+        self.readout_batched = readout_batched
 
     def forward_channels(self, x_in):
         peh = positional_encoding_harmonic
@@ -182,6 +187,11 @@ class StreamEmbedTransformer(torch.nn.Module):
     def _readout(self, x):
         if self.unembed_mode == "full":
             out = self.unembed(self.ln_final(x.flatten(-2, -1)))
+        elif self.unembed_mode == "block" and self.readout_batched:
+            # one checkpoint around the whole batched readout, as the per-channel path has one
+            # around each channel's Linear: only x is kept for the backward. The norm is inside
+            # it, so this is also the readout of readout_norm_in_checkpoint (it takes precedence)
+            out = checkpoint(self._readout_block_batched, x, use_reentrant=False)
         elif self.unembed_mode == "block":
             out = [
                 checkpoint(self._norm_unembed, ln, ue, x[:, i], use_reentrant=False)
@@ -202,6 +212,29 @@ class StreamEmbedTransformer(torch.nn.Module):
 
     def _norm_unembed(self, ln, ue, x):
         return ue(ln(x))
+
+    def _readout_block_batched(self, x):
+        """
+        The block readout, ue_i(ln_i(x[:, i])) for every channel i, as one normalisation and one
+        batched matmul over the stacked per-channel weights.
+        """
+        ln = self.ln_final[0]
+        # the normalisation itself is the same for every channel, only its affine part differs
+        if isinstance(ln, torch.nn.LayerNorm):
+            x = torch.nn.functional.layer_norm(x, ln.normalized_shape, eps=ln.eps)
+            if ln.weight is not None:
+                x = x * torch.stack([n.weight for n in self.ln_final]).to(x.dtype)
+            if ln.bias is not None:
+                x = x + torch.stack([n.bias for n in self.ln_final]).to(x.dtype)
+        else:
+            # RMSNorm of weathergen.model.norms (no normalized_shape): its own normalisation,
+            # then its weight, as its forward does
+            x = ln._norm(x.float()).type_as(x) * torch.stack([n.weight for n in self.ln_final])
+        # (channels, patches, dim_embed) @ (channels, dim_embed, dim_out) + bias
+        w = torch.stack([ue.weight for ue in self.unembed]).transpose(1, 2)
+        b = torch.stack([ue.bias for ue in self.unembed]).unsqueeze(1)
+        out = torch.baddbmm(b, x.transpose(0, 1), w)
+        return out.transpose(0, 1).flatten(-2, -1)
 
     def _embed_layers(self, x_in):
         x = positional_encoding_harmonic(self.embed(x_in.transpose(-2, -1)))

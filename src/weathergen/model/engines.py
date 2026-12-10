@@ -139,6 +139,7 @@ class EmbeddingEngine(torch.nn.Module):
                     readout_norm_in_checkpoint=self.cf.get(
                         "embed_readout_norm_in_checkpoint", False
                     ),
+                    readout_batched=self.cf.get("embed_readout_batched", False),
                 )
             elif si["embed"]["net"] == "linear":
                 self.embeds[stream_name] = StreamEmbedLinear(
