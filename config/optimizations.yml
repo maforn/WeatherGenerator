@@ -51,6 +51,10 @@ embed_readout_batched: True
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
 
+# LayerNorms that feed a Linear or flash attention run in the autocast dtype instead of float32,
+# without the casts up and back down around them (AdaLN norms too with layernorm_bf16_adaln)
+layernorm_bf16: True
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
