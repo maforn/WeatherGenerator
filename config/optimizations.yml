@@ -43,6 +43,10 @@ embed_checkpoint_per_chunk: True
 # copy the embedded tokens into cell order with index_copy_ (1D index) instead of scatter_
 embed_index_copy: True
 
+# stream embedding, 'block' readout: all channels in one LayerNorm and one batched matmul
+# (baddbmm) over the stacked per-channel weights instead of a loop over the channels
+embed_readout_batched: True
+
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
