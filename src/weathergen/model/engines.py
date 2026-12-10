@@ -6,6 +6,7 @@
 # In applying this licence, ECMWF does not waive the privileges and immunities
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
+import contextlib
 import dataclasses
 import math
 
@@ -17,6 +18,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
+from weathergen.model.activation_offload import AsyncCpuOffload
 from weathergen.model.attention import (
     MultiCrossAttentionHead,
     MultiCrossAttentionHeadVarlen,
@@ -42,6 +44,8 @@ def checkpoint_layers(
     use_reentrant: bool = False,
     blocks_per_checkpoint: int = 1,
     nested: bool = False,
+    offload_inputs: bool = False,
+    offload_attention: bool = False,
     **kwargs,
 ):
     """Run ``layers`` with one activation checkpoint per layer or, with ``per_block``, per
@@ -50,9 +54,19 @@ def checkpoint_layers(
     With ``nested`` (requires ``per_block``) each layer of a block checkpoint is checkpointed
     again inside it: the block inputs are saved as before, and the backward rebuilds one layer
     at a time instead of a whole block (one more forward of the layers).
+    With ``offload_inputs`` the inputs the checkpoints keep for the backward (one per checkpoint,
+    and each tensor in ``kwargs`` once) wait in pinned host memory instead of GPU memory; the
+    activations are still recomputed. Not inside another checkpoint (its hooks would take the
+    inputs over): the caller must not checkpoint around this call.
+    With ``offload_attention`` (implies ``offload_inputs``, per layer: ``per_block`` and
+    ``nested`` are ignored) the attention layers run without a checkpoint and every activation
+    they save goes to host memory, so the backward does not recompute them (94 % of the FE
+    recompute time); the other layers keep one checkpoint each, with the input offloaded.
     ``kwargs`` go to every layer, as in the block loops (layers ignore the ones they don't
     take)."""
     attention = (MultiSelfAttentionHead, MultiSelfAttentionHeadLocal, MultiSelfAttentionHeadVarlen)
+    if offload_attention:
+        per_block, nested, offload_inputs = False, False, True
     groups: list[list[torch.nn.Module]] = []
     num_blocks = 0
     for layer in layers:
@@ -62,8 +76,14 @@ def checkpoint_layers(
             groups.append([])
         groups[-1].append(layer)
     run = _run_layers_nested if nested and per_block else _run_layers
-    for group in groups:
-        x = _checkpoint_group(run, group, x, use_reentrant, **kwargs)
+    # offload in the forward only: a recompute (inside the backward) keeps its inputs on the GPU
+    offload = offload_inputs and torch.is_grad_enabled() and not _in_backward()
+    with AsyncCpuOffload() if offload else contextlib.nullcontext():
+        for group in groups:
+            if offload_attention and isinstance(group[0], attention):
+                x = _run_layers(group, x, **kwargs)
+            else:
+                x = _checkpoint_group(run, group, x, use_reentrant, **kwargs)
     return x
 
 
@@ -898,6 +918,8 @@ class ForecastingEngine(torch.nn.Module):
                 tokens,
                 blocks_per_checkpoint=self.cf.get("fe_blocks_per_checkpoint", 1),
                 nested=self.cf.get("fe_checkpoint_nested", False),
+                offload_inputs=self.cf.get("fe_checkpoint_offload_inputs", False),
+                offload_attention=self.cf.get("fe_offload_attention", False),
                 coords=coords,
                 ada_ln_aux=conditioning,
             )

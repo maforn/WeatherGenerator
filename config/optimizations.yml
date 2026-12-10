@@ -22,6 +22,17 @@ fe_checkpoint_per_step: True
 # 15.1 -> 11.6 GiB with fe_blocks_per_checkpoint 3); off by default.
 # requires: checkpoint_per_block
 fe_checkpoint_nested: False
+# forecast engine: the checkpoints' inputs (one latent tensor per checkpoint, coords once) wait in
+# pinned host memory until the backward (async copies on a side stream, port of Alejandro's
+# _AsyncCpuOffload); replaces fe_checkpoint_per_step, so one FE forward less. Best with
+# checkpoint_per_block=False (per layer: smallest GPU burst). Host memory per GPU grows with
+# cells x width x forecast steps x checkpoints (L5/w2048 ~3-6 GiB per layer, L7 ~50-99 GiB).
+fe_checkpoint_offload_inputs: False
+# forecast engine hybrid (implies fe_checkpoint_offload_inputs, per layer): attention layers run
+# without a checkpoint and all their saved activations go to host memory (no attention recompute,
+# ~94 % of the FE recompute time); MLPs and norms keep a checkpoint with the input offloaded.
+# Host memory ~4-5x fe_checkpoint_offload_inputs (L5/w2048 ~15 GiB per GPU).
+fe_offload_attention: False
 
 # decoder (PerceiverIOCoordConditioning): project keys/values once per cell, then select each
 # cell's 9 neighbours by index instead of copying them

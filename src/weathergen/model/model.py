@@ -905,8 +905,14 @@ class Model(torch.nn.Module):
 
             if self.forecast_engine:
                 # apply forecasting engine
-                if self.cf.get("fe_checkpoint_per_step", False) and not diff_cf.get(
-                    "enabled", False
+                # fe_checkpoint_offload_inputs (and fe_offload_attention) replace the per-step
+                # checkpoint: under it, the step checkpoint's hooks would take over the inputs
+                # meant for host memory
+                if (
+                    self.cf.get("fe_checkpoint_per_step", False)
+                    and not self.cf.get("fe_checkpoint_offload_inputs", False)
+                    and not self.cf.get("fe_offload_attention", False)
+                    and not diff_cf.get("enabled", False)
                 ):
                     # keep only the step input for the backward, which reruns this step's
                     # forecast engine (with its own checkpoints inside) before going through it
