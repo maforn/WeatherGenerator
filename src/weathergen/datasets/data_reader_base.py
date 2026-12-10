@@ -260,7 +260,7 @@ class ReaderData:
         return self
 
 
-def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
+def check_reader_data(rdata: ReaderData, dtr: DTRange, check_window: bool = True) -> None:
     """
     Check that ReaderData is valid
 
@@ -270,6 +270,9 @@ def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
         ReaderData to check
     dtr :
         datetime range of window for which the rdata is valid
+    check_window :
+        Check that the datetimes lie in dtr. Callers that have just selected the points by
+        this window can skip it.
 
     Returns
     -------
@@ -296,9 +299,10 @@ def check_reader_data(rdata: ReaderData, dtr: DTRange) -> None:
         f"{rdata.datetimes.shape[0]}"
     )
 
-    assert np.logical_and(rdata.datetimes >= dtr.start, rdata.datetimes < dtr.end).all(), (
-        f"datetimes for data points violate window {dtr}."
-    )
+    if check_window:
+        assert np.logical_and(rdata.datetimes >= dtr.start, rdata.datetimes < dtr.end).all(), (
+            f"datetimes for data points violate window {dtr}."
+        )
 
 
 class DataReaderBase(metaclass=ABCMeta):
@@ -312,6 +316,7 @@ class DataReaderBase(metaclass=ABCMeta):
 
     # set by the sampler from cf; off for readers built elsewhere
     skip_all_valid_filter_copy = False
+    fast_read_copies = False
 
     # The fields that need to be set by the child classes
     source_channels: list[str] = abstract_attribute()
