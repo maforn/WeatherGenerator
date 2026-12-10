@@ -181,6 +181,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             skip_train_inverse_indices=cf.get("skip_train_inverse_indices", False),
             source_direct_build=cf.get("source_direct_build", False),
             fast_read_copies=self.fast_read_copies,
+            tokenize_coords_only=cf.get("tokenize_coords_only", False),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))

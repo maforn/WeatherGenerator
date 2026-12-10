@@ -67,6 +67,9 @@ skip_all_valid_filter_copy: True
 # needed columns; no concatenation when one reader has points; tensors on the numpy memory)
 fast_read_copies: True
 
+# data loader: space-time tokenization (ERA5 input) selects only the coordinates per time step
+tokenize_coords_only: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 
