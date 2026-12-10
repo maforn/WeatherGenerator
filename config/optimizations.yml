@@ -55,6 +55,12 @@ decoder_num_chunks: 2
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
 
+# Python's GC: freeze what is alive before the first step, full collections only at step ends
+# (one per step with the flag above); profiled runs drop the batch's and loss's nvtx wrappers
+python_gc_freeze: True
+python_gc_collect_every: 1
+python_gc_break_nvtx_cycles: True
+
 # data loader: each of the two target tokenizer calls computes only the fields its caller
 # uses (values or coordinates)
 target_requested_fields_only: True
