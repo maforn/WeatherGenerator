@@ -83,6 +83,11 @@ decoder_pred_head_in_chunk: True
 # requires: embed_target_coords net "linear" (as in all stream configs); no effect otherwise
 decoder_tc_tokens_in_chunk: True
 
+# LayerNorms that feed a Linear or flash attention run in the autocast dtype instead of float32,
+# without the casts up and back down around them (AdaLN norms too with layernorm_bf16_adaln);
+# with embed_readout_batched the stream-embedding readout norms still run in float32
+layernorm_bf16: True
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
