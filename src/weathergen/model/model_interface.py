@@ -636,4 +636,14 @@ def get_model(cf: Config, training_mode: TrainingMode, dataset, overrides):
                 f"{len(left)} left in float32 under autocast (adaln={with_adaln}): {left}"
             )
 
+    # after layernorm_bf16: both select exact torch.nn.LayerNorm instances, and the Triton switch
+    # sets impl = "triton" on the norms layernorm_bf16 converted (the reverse order would leave
+    # none for layernorm_bf16)
+    if cf_with_overrides.get("layernorm_impl", "torch") == "triton":
+        from weathergen.model.layernorm_triton import use_triton_layernorms
+
+        counts = use_triton_layernorms(model)
+        if is_root():
+            logger.info(f"layernorm_impl=triton: {counts}")
+
     return model

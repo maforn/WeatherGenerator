@@ -88,6 +88,11 @@ decoder_tc_tokens_in_chunk: True
 # with embed_readout_batched the stream-embedding readout norms still run in float32
 layernorm_bf16: True
 
+# LayerNorms as multi-row Triton kernels, forward and backward, on CUDA (fast for the small q/k
+# norms): plain torch.nn.LayerNorm in float32, those of layernorm_bf16 in the autocast dtype;
+# off when missing: "torch", the PyTorch LayerNorm
+layernorm_impl: triton
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
