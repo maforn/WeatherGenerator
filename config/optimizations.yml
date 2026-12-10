@@ -59,6 +59,9 @@ target_requested_fields_only: True
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
 
+# data loader: space-time tokenization (ERA5 input) selects only the coordinates per time step
+tokenize_coords_only: True
+
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
 

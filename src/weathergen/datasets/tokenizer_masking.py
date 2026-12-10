@@ -81,6 +81,7 @@ class TokenizerMasking(Tokenizer):
         fast_time_encoding: bool = False,
         skip_train_inverse_indices: bool = False,
         source_direct_build: bool = False,
+        tokenize_coords_only: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -94,6 +95,8 @@ class TokenizerMasking(Tokenizer):
         self.skip_train_inverse_indices = skip_train_inverse_indices
         # source tokens written into one tensor (see tokenize_apply_mask_source_direct)
         self.source_direct_build = source_direct_build
+        # space-time tokenization copies only the coordinates per time step
+        self.tokenize_coords_only = tokenize_coords_only
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -113,6 +116,7 @@ class TokenizerMasking(Tokenizer):
 
         tok_spacetime = stream_info.get("tokenize_spacetime", False)
         tok = tokenize_spacetime if tok_spacetime else tokenize_space
+        tok_kwargs = {"coords_only": True} if tok_spacetime and self.tokenize_coords_only else {}
         hl = self.healpix_level
         token_size = stream_info["token_size"]
 
@@ -124,7 +128,7 @@ class TokenizerMasking(Tokenizer):
                 continue
             # tokenize data
             idxs_cells, idxs_cells_lens = tok(
-                readerdata_to_torch(rdata), token_size, hl, pad_tokens
+                readerdata_to_torch(rdata), token_size, hl, pad_tokens, **tok_kwargs
             )
             tokens += [(idxs_cells, idxs_cells_lens)]
 

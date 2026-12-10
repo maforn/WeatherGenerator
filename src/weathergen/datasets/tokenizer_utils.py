@@ -248,9 +248,13 @@ def tokenize_spacetime(
     token_size,
     hl,
     pad_tokens=True,
+    coords_only=False,
 ):
     """Tokenize respecting an intrinsic time step in the data, i.e. each time step is tokenized
     separately
+
+    coords_only (`tokenize_coords_only`): tokenize_space only uses the coordinates, so select only
+    those per time step instead of copying geoinfos and data channels too; same tokens.
     """
 
     num_healpix_cells = 12 * 4**hl
@@ -262,12 +266,20 @@ def tokenize_spacetime(
     for _, t in enumerate(t_unique):
         # data for current time step
         mask = t == rdata.datetimes
-        # datapoints without values have no data rows
-        data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
-        rdata_cur = IOReaderData(
-            rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
-        )
-        idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
+        if coords_only:
+            # the call of tokenize_space without the copies it does not use
+            idxs_cur, idxs_cur_lens = hpy_splits(
+                rdata.coords[mask], hl, token_size, pad_tokens, offset_step
+            )
+        else:
+            # datapoints without values have no data rows
+            data_cur = rdata.data[mask] if len(rdata.data) > 0 else rdata.data
+            rdata_cur = IOReaderData(
+                rdata.coords[mask], rdata.geoinfos[mask], data_cur, rdata.datetimes[mask]
+            )
+            idxs_cur, idxs_cur_lens = tokenize_space(
+                rdata_cur, token_size, hl, pad_tokens, offset_step
+            )
 
         # collect data for all time steps
         idxs_cells = [t + tc for t, tc in zip(idxs_cells, idxs_cur, strict=True)]
