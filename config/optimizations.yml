@@ -102,6 +102,12 @@ train_gc_collect_every_step: True
 # per-step one above and the automatic ones); frozen objects are never collected
 train_gc_freeze: True
 
+# Python's GC: no automatic full collections in training, one at the end of each step (the one of
+# train_gc_collect_every_step if on; forked loader workers keep CPython's automatic ones);
+# profiled runs drop the batch's and loss's nvtx wrappers
+python_gc_collect_every: 1
+python_gc_break_nvtx_cycles: True
+
 # free the step's target tokens and coordinates, predictions and targets before the backward
 # instead of keeping them through it (Physical target_and_aux_calc only; not on the steps that
 # compute the collapse metrics)

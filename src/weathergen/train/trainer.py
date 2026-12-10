@@ -57,6 +57,7 @@ from weathergen.train.utils import (
 )
 from weathergen.utils.distributed import is_root
 from weathergen.utils.inference_logger import EXTRA_INFERENCE_WRITERS
+from weathergen.utils.python_gc import GcConfig, GcControl
 from weathergen.utils.train_logger import (
     ScalarMetricsJSONLWriter,
     TrainLogger,
@@ -188,6 +189,9 @@ class Trainer(TrainerBase):
         self.loss_spike_history = deque()
         # writes validation output in the background while validate() runs
         self.output_writer: AsyncOutputWriter | None = None
+        # Python garbage collector instrumentation and control (`python_gc_*` config keys), set
+        # from the config in init(); until then (e.g. a Trainer used without init()) it does nothing
+        self.gc_control: GcControl = GcControl(GcConfig())
 
     def get_batch_size_total(self, batch_size_per_gpu) -> int:
         """
@@ -289,6 +293,10 @@ class Trainer(TrainerBase):
             log_fn=self.train_logger.log_metrics,
             enabled=collapse_config.get("enabled", False),
         )
+
+        # before the data loaders fork their workers, so that they inherit the gc callbacks
+        self.gc_control = GcControl.from_config(cf)
+        self.gc_control.install()
 
     def get_target_aux_calculators(self, mode_cfg):
         """
@@ -786,6 +794,7 @@ class Trainer(TrainerBase):
             gc.collect()
             gc.freeze()
 
+        self.gc_control.before_training()
         dataset_iter = iter(self.data_loader)
 
         for optimizer in self.optimizers:
@@ -807,7 +816,9 @@ class Trainer(TrainerBase):
                 )
                 release_targets = False
         zero_grad_after_step = self.cf.get("zero_grad_after_step", False)
-        for bidx, batch in self.train_batches(dataset_iter):
+        # the gc control's end-of-step work (manual collection, stats) runs after each step,
+        # after the collection of train_gc_collect_every_step at the end of the loop body
+        for bidx, batch in self.gc_control.steps(self.train_batches(dataset_iter)):
             if cf.data_loading.get("memory_pinning", False):
                 # pin memory for faster CPU-GPU transfer
                 batch = batch.pin_memory()

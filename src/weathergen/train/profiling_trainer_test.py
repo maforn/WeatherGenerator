@@ -8,6 +8,8 @@
 # nor does it submit to any jurisdiction.
 
 import contextlib
+import gc
+import weakref
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +24,7 @@ from weathergen.train.profiling_trainer import ProfilingTrainer  # noqa: E402
 from weathergen.train.trainer import Trainer  # noqa: E402
 from weathergen.utils import performance  # noqa: E402
 from weathergen.utils.profiling import ProfilingConfig  # noqa: E402
+from weathergen.utils.python_gc import GcConfig, GcControl  # noqa: E402
 
 
 def _validate_and_record(stage: str, profiling_cfg: ProfilingConfig) -> list[str]:
@@ -206,3 +209,34 @@ def test_step_timing_is_off_by_default(caplog):
         _step_timing_trainer(False, clock)
 
     assert not [r for r in caplog.records if "Step time rank" in r.getMessage()]
+
+
+class _TrainingBatch:
+    def pin_memory(self):
+        return self
+
+    def to_device(self, *args):
+        pass
+
+
+@pytest.mark.parametrize("break_nvtx_cycles", [False, True])
+def test_break_nvtx_cycles_drops_the_batch_wrappers_after_the_step(break_nvtx_cycles):
+    trainer = ProfilingTrainer(
+        OmegaConf.create({"metrics": 1}), ProfilingConfig(enabled=True, nvtx_annotate=True)
+    )
+    trainer.gc_control = GcControl(GcConfig(break_nvtx_cycles=break_nvtx_cycles))
+    gc.disable()
+    try:
+        with patch.object(performance, "nvtx_range", lambda name: contextlib.nullcontext()):
+            steps = trainer._with_nvtx(iter([(0, _TrainingBatch())]))
+            _bidx, batch = next(steps)
+            assert {"pin_memory", "to_device"} <= vars(batch).keys(), "wrapped in the step"
+            batch.to_device(None)
+            list(steps)  # the step is done
+        wrapped = {"pin_memory", "to_device"} & vars(batch).keys()
+        assert wrapped == (set() if break_nvtx_cycles else {"pin_memory", "to_device"})
+        ref = weakref.ref(batch)
+        del batch
+        assert (ref() is None) == break_nvtx_cycles, "without, only the collector frees it"
+    finally:
+        gc.enable()
