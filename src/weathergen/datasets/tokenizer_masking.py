@@ -33,16 +33,35 @@ from weathergen.train.utils import TRAIN
 from weathergen.utils.utils import is_stream_diagnostic
 
 
-def readerdata_to_torch(rdata: IOReaderData) -> IOReaderData:
+def _numpy_to_torch(array, share_memory: bool) -> torch.Tensor:
+    """
+    torch.tensor(array), or with share_memory a tensor on the array's memory where torch allows
+    it (writeable, native byte order, non-negative strides): same dtype, shape and values
+    """
+    if (
+        share_memory
+        and np.asarray(array) is array  # a plain numpy array
+        and array.flags.writeable
+        and array.dtype.isnative
+        and all(stride >= 0 for stride in array.strides)
+    ):
+        return torch.from_numpy(array)
+    return torch.tensor(array)
+
+
+def readerdata_to_torch(rdata: IOReaderData, share_memory: bool = False) -> IOReaderData:
     """
     Convert data, coords, and geoinfos to torch tensor
+
+    share_memory (`reader_tensors_no_copy`): use the numpy arrays' memory instead of copying it;
+    rdata no longer refers to the arrays afterwards.
     """
     if type(rdata.coords) is not torch.Tensor:
-        rdata.coords = torch.tensor(rdata.coords)
+        rdata.coords = _numpy_to_torch(rdata.coords, share_memory)
     if type(rdata.geoinfos) is not torch.Tensor:
-        rdata.geoinfos = torch.tensor(rdata.geoinfos)
+        rdata.geoinfos = _numpy_to_torch(rdata.geoinfos, share_memory)
     if type(rdata.data) is not torch.Tensor:
-        rdata.data = torch.tensor(rdata.data)
+        rdata.data = _numpy_to_torch(rdata.data, share_memory)
 
     return rdata
 
@@ -92,6 +111,7 @@ class TokenizerMasking(Tokenizer):
         source_build_threads: int = 0,
         hpy_sort_chunks: bool = False,
         hpy_splits_masked: bool = False,
+        reader_tensors_no_copy: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -123,6 +143,8 @@ class TokenizerMasking(Tokenizer):
         self.hpy_sort_chunks = hpy_sort_chunks
         # the sorted points placed into their token slots with one boolean mask (see hpy_splits)
         self.hpy_splits_masked = hpy_splits_masked
+        # tensors on the readers' arrays instead of copies of them (see readerdata_to_torch)
+        self.reader_tensors_no_copy = reader_tensors_no_copy
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -167,7 +189,7 @@ class TokenizerMasking(Tokenizer):
                 continue
             # tokenize data
             idxs_cells, idxs_cells_lens = tok(
-                readerdata_to_torch(rdata),
+                readerdata_to_torch(rdata, self.reader_tensors_no_copy),
                 token_size,
                 hl,
                 pad_tokens,

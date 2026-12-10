@@ -118,6 +118,14 @@ obs_read_window_rows: True
 # arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
 obs_columns_take: True
 
+# data loader: when one reader of a stream has points in the window (e.g. one obs file), its
+# arrays are used as they are instead of concatenating the readers (a copy); the same arrays
+skip_single_reader_combine: True
+
+# data loader: the tokenizer makes the tensors of the read points on the readers' arrays
+# (torch.from_numpy) instead of copying them (torch.tensor); the same tensors
+reader_tensors_no_copy: True
+
 # data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
 # one thread); 0 here: it hangs forked workers (training), and the threaded loader options need
 # one torch thread

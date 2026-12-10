@@ -110,15 +110,49 @@ def get_target_coords_dtype(cf: Config, stream_info: dict) -> torch.dtype | None
     return get_dtype(cf.mixed_precision_dtype)
 
 
+def _single_nonempty_reader_data(rdatas: list) -> IOReaderData | None:
+    """
+    IOReaderData.combine(rdatas) without copies, if one item has points and combine would
+    return its arrays unchanged (`skip_single_reader_combine`); None otherwise
+
+    combine concatenates onto empty arrays shaped like the first item, so the first item's
+    dtypes and column counts must match the non-empty item's.
+    """
+    nonempty = [r for r in rdatas if not r.is_empty()]
+    if len(nonempty) != 1:
+        return None
+    first, other = rdatas[0], nonempty[0]
+    for name in ("coords", "geoinfos", "data", "datetimes"):
+        a, b = getattr(first, name), getattr(other, name)
+        if a.dtype != b.dtype or a.ndim != b.ndim or a.shape[1:] != b.shape[1:]:
+            return None
+    # the checks of combine
+    for r in rdatas:
+        n_datapoints = len(r.datetimes)
+        assert r.coords.shape == (n_datapoints, 2), "number of datapoints do not match"
+        assert r.geoinfos.shape[0] == n_datapoints, "number of datapoints do not match"
+        assert len(r.data) in (0, n_datapoints), "number of datapoints do not match"
+    return IOReaderData(
+        other.coords, other.geoinfos, other.data, other.datetimes, bool(other.is_spoof)
+    )
+
+
 def collect_datasources(
-    stream_datasets: list, idx: int, type: str, rng, with_values: bool = True, reads=None
+    stream_datasets: list,
+    idx: int,
+    type: str,
+    rng,
+    with_values: bool = True,
+    reads=None,
+    skip_single_reader_combine: bool = False,
 ) -> IOReaderData:
     """
     Utility function to collect all sources / targets from streams list
 
     rng and num_subset are used to drop data; with_values=False collects the target points
     without their values (inference without targets); reads: the reads done ahead, by
-    (id(reader), type, idx) (stream_read_ahead)
+    (id(reader), type, idx) (stream_read_ahead); skip_single_reader_combine: no concatenation
+    of the readers when only one has points
     """
 
     rdatas = []
@@ -163,6 +197,11 @@ def collect_datasources(
 
     sname = stream_datasets[0].stream_info["name"] if stream_datasets else ""
     with io_timer(sname, f"{type} combine readers"):
+        if (
+            skip_single_reader_combine
+            and (combined := _single_nonempty_reader_data(rdatas)) is not None
+        ):
+            return combined
         return IOReaderData.combine(rdatas)
 
 
@@ -173,6 +212,9 @@ class _Stream:
 
 
 class MultiStreamDataSampler(torch.utils.data.IterableDataset):
+    # set from cf in __init__; off for samplers built without it
+    skip_single_reader_combine = False
+
     def __init__(self, cf: Config, mode_cfg: dict, stage: Stage):
         super(MultiStreamDataSampler, self).__init__()
 
@@ -192,6 +234,8 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.loader_worker_num_threads = cf.get("loader_worker_num_threads", 0)
         self.stream_read_ahead = cf.get("stream_read_ahead", False)
         self.stream_read_ahead_first_window = cf.get("stream_read_ahead_first_window", False)
+        # no concatenation of a stream's readers when only one has points, same batches
+        self.skip_single_reader_combine = cf.get("skip_single_reader_combine", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -217,6 +261,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             source_build_threads=cf.get("source_build_threads", 0),
             hpy_sort_chunks=cf.get("hpy_sort_chunks", False),
             hpy_splits_masked=cf.get("hpy_splits_masked", False),
+            reader_tensors_no_copy=cf.get("reader_tensors_no_copy", False),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
@@ -766,7 +811,14 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             for idx in range(base_idx - num_steps_input_max + 1, base_idx + 1):
                 # TODO: check that we are not out of bounds when we go back in time
 
-                rdata = collect_datasources(stream_ds, idx, "source", self.rng, reads=reads)
+                rdata = collect_datasources(
+                    stream_ds,
+                    idx,
+                    "source",
+                    self.rng,
+                    reads=reads,
+                    skip_single_reader_combine=self.skip_single_reader_combine,
+                )
 
                 if rdata.is_empty():
                     # work around for https://github.com/pytorch/pytorch/issues/158719
@@ -793,7 +845,13 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                 step_forecast_dt = base_idx + (self.time_step * timestep_idx) // self.step_timedelta
 
                 rdata = collect_datasources(
-                    stream_ds, step_forecast_dt, "target", self.rng, with_values, reads
+                    stream_ds,
+                    step_forecast_dt,
+                    "target",
+                    self.rng,
+                    with_values,
+                    reads,
+                    skip_single_reader_combine=self.skip_single_reader_combine,
                 )
 
                 if rdata.is_empty():
