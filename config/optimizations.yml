@@ -43,10 +43,6 @@ embed_checkpoint_per_chunk: True
 # copy the embedded tokens into cell order with index_copy_ (1D index) instead of scatter_
 embed_index_copy: True
 
-# stream embedding, 'block' readout: all channels in one LayerNorm and one batched matmul
-# (baddbmm) over the stacked per-channel weights instead of a loop over the channels
-embed_readout_batched: True
-
 # run the decoder over this many groups of cells (smaller flash-attn backward scratch;
 # 2 measured on the lowres operan config)
 decoder_num_chunks: 2
@@ -62,13 +58,6 @@ target_requested_fields_only: True
 # data loader: when every row is valid (NaN filter) or in the time window (obs), keep views
 # instead of copies; needs readers that return new arrays on every call (anemoi, obs)
 skip_all_valid_filter_copy: True
-
-# data loader: fewer copies between the read and the torch tensors (obs: one gather of the
-# needed columns; no concatenation when one reader has points; tensors on the numpy memory)
-fast_read_copies: True
-
-# data loader: space-time tokenization (ERA5 input) selects only the coordinates per time step
-tokenize_coords_only: True
 
 # data loader: count the masked tokens and points per cell with one bincount
 masked_counts_bincount: True
