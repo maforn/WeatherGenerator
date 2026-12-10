@@ -34,10 +34,15 @@ from weathergen.model.utils import ActivationFactory
 from weathergen.utils.utils import get_dtype
 
 
-def checkpoint_layers(layers, per_block: bool, x, *args, blocks_per_checkpoint: int = 1):
+def checkpoint_layers(
+    layers, per_block: bool, x, *args, blocks_per_checkpoint: int = 1, nested: bool = False
+):
     """Run ``layers`` with one activation checkpoint per layer or, with ``per_block``, per
     ``blocks_per_checkpoint`` blocks (a block: an attention layer and the layers up to the next
-    one): half as many inputs (or fewer) are saved for the backward pass, with the same math."""
+    one): half as many inputs (or fewer) are saved for the backward pass, with the same math.
+    With ``nested`` (requires ``per_block``) each layer of a block checkpoint is checkpointed
+    again inside it: the block inputs are saved as before, and the backward rebuilds one layer
+    at a time instead of a whole block (one more forward of the layers)."""
     attention = (MultiSelfAttentionHead, MultiSelfAttentionHeadLocal, MultiSelfAttentionHeadVarlen)
     groups: list[list[torch.nn.Module]] = []
     num_blocks = 0
@@ -47,20 +52,49 @@ def checkpoint_layers(layers, per_block: bool, x, *args, blocks_per_checkpoint: 
         if not groups or not per_block or starts_group:
             groups.append([])
         groups[-1].append(layer)
+    run = _run_layers_nested if nested and per_block else _run_layers
     for group in groups:
-        x = checkpoint(_run_layers, group, x, *args, use_reentrant=False)
+        x = _checkpoint_group(run, group, x, *args)
+    return x
+
+
+def _in_backward() -> bool:
+    # a forward run inside the backward pass: the recompute of an activation checkpoint
+    return torch._C._current_graph_task_id() != -1
+
+
+def _checkpoint_group(run, group, x, *args):
+    x = checkpoint(run, group, x, *args, use_reentrant=False)
+    if _in_backward():
+        # this checkpoint ran inside the recompute of an outer one (fe_checkpoint_per_step,
+        # ae_local_checkpoint_outer, nesting): its activations are discarded and its own
+        # recompute gathers the weights again, so free them now instead of at the end of the
+        # group's backward (otherwise every group of the outer region stays gathered)
+        for layer in group:
+            if isinstance(layer, FSDPModule):
+                layer.reshard()
     return x
 
 
 def _run_layers(layers, x, *args):
-    # FSDP gathers a module's weights only for its own backward, so a recompute over several
-    # modules has to gather the weights of the others first
-    if len(layers) > 1:
+    # In the backward FSDP2 skips the all-gather in a module's forward hook once the module is
+    # in its backward, relying on the module's pre-backward hook to have gathered the weights.
+    # A recompute can run a module before that hook fires: the other modules of a multi-module
+    # checkpoint, and any module an outer checkpoint recomputes after the module's backward
+    # for a later call has already started (forecast steps, local-assimilation chunks), which
+    # then ran on sharded weights ("got mixed torch.Tensor and DTensor"). Gather them here.
+    if _in_backward():
         for layer in layers:
             if isinstance(layer, FSDPModule):
                 layer.unshard()
     for layer in layers:
         x = layer(x) if isinstance(layer, torch.nn.LayerNorm) else layer(x, *args)
+    return x
+
+
+def _run_layers_nested(layers, x, *args):
+    for layer in layers:
+        x = _checkpoint_group(_run_layers, [layer], x, *args)
     return x
 
 
@@ -686,8 +720,15 @@ class ForecastingEngine(torch.nn.Module):
         aux_info = None
         per_block = self.cf.get("checkpoint_per_block", False)
         n = self.cf.get("fe_blocks_per_checkpoint", 1)
+        nested = self.cf.get("fe_checkpoint_nested", False)
         return checkpoint_layers(
-            self.fe_blocks, per_block, tokens, coords, aux_info, blocks_per_checkpoint=n
+            self.fe_blocks,
+            per_block,
+            tokens,
+            coords,
+            aux_info,
+            blocks_per_checkpoint=n,
+            nested=nested,
         )
 
 
