@@ -34,7 +34,8 @@ from weathergen.utils.distributed import get_rank, is_root
 logger: logging.Logger = logging.getLogger(__name__)
 
 TIME_FORMAT_STR: str = "%b_%d_%H_%M_%S"
-MAX_NUM_OF_MEM_EVENTS_PER_SNAPSHOT: int = 100000
+# the recorder keeps only the last events: 100000 covered 3.8 s of a 6.4 s step
+MAX_NUM_OF_MEM_EVENTS_PER_SNAPSHOT: int = 1000000
 
 
 @dataclasses.dataclass(frozen=True)
