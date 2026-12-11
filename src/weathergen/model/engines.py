@@ -662,8 +662,14 @@ class GlobalAssimilationEngine(torch.nn.Module):
     def forward(self, tokens, coords=None):
         intermediates: list[torch.Tensor] = []
         logical_layer = 0
+        # ae_global_blocks_no_checkpoint: no checkpoint per block; the encoder's checkpoint around
+        # this engine stays, so the backward rebuilds the blocks once instead of twice
+        no_checkpoint = self.cf.get("ae_global_blocks_no_checkpoint", False)
         for block in self.ae_global_blocks:
-            tokens = checkpoint(block, tokens, coords=coords, use_reentrant=False)
+            if no_checkpoint:
+                tokens = block(tokens, coords=coords)
+            else:
+                tokens = checkpoint(block, tokens, coords=coords, use_reentrant=False)
             if isinstance(block, MLP):
                 if self.tap_global_layers and logical_layer in self.tap_global_layers:
                     intermediates.append(tokens)

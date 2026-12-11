@@ -153,9 +153,17 @@ class EncoderModule(torch.nn.Module):
             self.embed_engine, batch, model_params.pe_embed, use_reentrant=False
         )
 
-        tokens_global, posteriors = checkpoint(
-            self.assimilate_local, model_params, stream_cell_tokens, batch, use_reentrant=False
-        )
+        if self.cf.get("assimilate_local_no_checkpoint", False):
+            # no checkpoint around the local assimilation (local engine, local-to-global adapter,
+            # query aggregation): the inputs of the checkpoints inside it are kept until the
+            # backward instead of rebuilt by one more forward of all of it
+            tokens_global, posteriors = self.assimilate_local(
+                model_params, stream_cell_tokens, batch
+            )
+        else:
+            tokens_global, posteriors = checkpoint(
+                self.assimilate_local, model_params, stream_cell_tokens, batch, use_reentrant=False
+            )
 
         intermediates: list[torch.Tensor] = []
         if self.tap_local2global:

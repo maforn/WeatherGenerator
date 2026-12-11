@@ -47,6 +47,18 @@ ae_local_checkpoint_outer: True
 # keeping them until the backward (same math)
 ae_adapter_kv_positional: True
 
+# K1 of the hackathon stack (both keys together): the global assimilation blocks without their
+# own checkpoints (the checkpoint around the whole engine stays: the backward runs them once
+# instead of twice), and no checkpoint around the whole local assimilation (local engine,
+# local-to-global adapter, query aggregation: one forward of it less; the checkpoints inside it
+# keep their inputs until the backward instead)
+# off here until decided: with assimilate_local_no_checkpoint, ae_adapter_kv_positional frees
+# nothing (the local tokens are kept until the backward), and with ae_local_checkpoint_outer the
+# local engine stays under its per-chunk checkpoint (the hackathon's K1 keeps the inputs of the
+# local engine's blocks, as here only with ae_local_checkpoint_outer False)
+ae_global_blocks_no_checkpoint: False
+assimilate_local_no_checkpoint: False
+
 # run the stream-embedding layers over this many chunks of patches (bounds the backward burst;
 # 4 measured on the lowres operan config)
 embed_num_chunks: 4
