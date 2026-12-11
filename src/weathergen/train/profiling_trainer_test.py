@@ -9,6 +9,7 @@
 
 import contextlib
 import gc
+import re
 import weakref
 from unittest.mock import patch
 
@@ -175,6 +176,7 @@ def _step_timing_trainer(enabled: bool, clock: _Clock) -> None:
     train_logging = OmegaConf.create({"terminal": 2, "metrics": 3})
     trainer = ProfilingTrainer(train_logging, ProfilingConfig(enabled=True))
     trainer.cf = OmegaConf.create({"rank": 2})
+    trainer.devices = ["cuda:0"]  # read for the NVML fields, where CUDA is available
     trainer.step_timing = enabled
 
     def slow_batches():
@@ -214,6 +216,34 @@ def test_step_timing_line_ends_with_the_process_memory(caplog, monkeypatch):
 
     lines = [r.getMessage() for r in caplog.records if "Step time rank" in r.getMessage()]
     assert all(line.endswith(" process_gib=13.00 non_pytorch_gib=1.50") for line in lines)
+
+
+# `STEP_LINE` of `perf-summary steps` (tools/perf-summary/perf-summary in the JSC
+# weathergenerator-experiments repository), verbatim: the step lines must keep matching it
+_PERF_SUMMARY_STEP_LINE = re.compile(
+    r"Step time rank (\d+) batch \d+: wait_ms=([\d.]+) step_ms=[\d.]+ "
+    r"period_ms=([\d.]+) log=\d max_alloc_gib=([\d.]+) max_reserved_gib=([\d.]+)"
+    r"(?: process_gib=([\d.]+) non_pytorch_gib=([\d.]+))?"
+)
+
+
+@pytest.mark.parametrize("nvml", [False, True])
+def test_step_lines_parse_with_perf_summary(caplog, monkeypatch, nvml):
+    clock = _Clock()
+    monkeypatch.setattr(profiling_trainer.time, "perf_counter", clock)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # allocator peaks 0.00
+    fields = {"process_gib": 13.0, "non_pytorch_gib": 1.5} if nvml else {}
+    monkeypatch.setattr(ProfilingTrainer, "_process_memory_fields", lambda self: fields)
+
+    with caplog.at_level("INFO", logger=profiling_trainer.logger.name):
+        _step_timing_trainer(True, clock)
+
+    matches = [_PERF_SUMMARY_STEP_LINE.search(m) for m in caplog.messages]
+    matches = [m for m in matches if m is not None]
+    assert len(matches) == 4
+    # rank, wait_ms, period_ms, max_alloc_gib, max_reserved_gib, process_gib, non_pytorch_gib
+    process = ("13.00", "1.50") if nvml else (None, None)
+    assert all(m.groups() == ("2", "250.0", "1250.0", "0.00", "0.00", *process) for m in matches)
 
 
 def test_memory_after_setup_is_logged_once_with_step_timing(caplog, monkeypatch):
