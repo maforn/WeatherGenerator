@@ -31,6 +31,7 @@ from weathergen.model.attention import (
     MultiSelfAttentionHeadVarlen,
 )
 from weathergen.model.embeddings import StreamEmbedLinear
+from weathergen.model.fused_glue import configure_fused_glue
 from weathergen.model.layernorm_bf16 import use_autocast_dtype_layernorms
 from weathergen.model.layers import MLP
 from weathergen.model.model import Model, ModelParams
@@ -646,4 +647,8 @@ def get_model(cf: Config, training_mode: TrainingMode, dataset, overrides):
         if is_root():
             logger.info(f"layernorm_impl=triton: {counts}")
 
+    # rope_impl and adaln_fused (off when missing), last as in the hackathon stack; the order
+    # does not matter: adaln_fused swaps the class of AdaLayerNorm, the switches above that of
+    # its norm
+    configure_fused_glue(model, cf_with_overrides)
     return model

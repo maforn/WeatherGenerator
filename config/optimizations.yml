@@ -93,6 +93,17 @@ layernorm_bf16: True
 # off when missing: "torch", the PyTorch LayerNorm
 layernorm_impl: triton
 
+# 2D RoPE: the cos/sin tables computed once per coordinate tensor (the coordinate buffers of the
+# global and forecast engines: once per run) and applied to q and k with one Triton kernel per
+# tensor and pass that rounds like the eager ops (same values); off when missing: "eager"
+# requires: rope_2D (off in default_config.yml); no effect otherwise
+rope_impl: fused
+
+# AdaLayerNorm modulation norm(x) * (1 + scale) + shift as one Triton kernel per pass instead of
+# three (backward: five), same values; written in the autocast dtype where its only consumer is
+# one Linear (the MLP pre-norm, the cross-attention query norm)
+adaln_fused: True
+
 # free each step's batch, predictions, targets and loss and run gc.collect() at the end of
 # the step, before the next batch is copied to the GPU
 train_gc_collect_every_step: True
