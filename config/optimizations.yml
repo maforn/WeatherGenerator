@@ -131,6 +131,13 @@ train_gc_freeze: True
 python_gc_collect_every: 1
 python_gc_break_nvtx_cycles: True
 
+# training: a background thread takes the next batch from the data loader, pins it (memory_pinning)
+# and copies it to the GPU on a copy stream while the current step runs, instead of the training
+# loop doing it between steps; the same batches in the same order. Costs one more batch on the
+# GPU (without its source tokens with source_tokens_on_cpu): the next batch is there during the
+# step, before train_gc_collect_every_step frees the current one at its end. Validation unchanged
+prefetch_to_device: True
+
 # free the step's target tokens and coordinates, predictions and targets before the backward
 # instead of keeping them through it (Physical target_and_aux_calc only; not on the steps that
 # compute the collapse metrics)

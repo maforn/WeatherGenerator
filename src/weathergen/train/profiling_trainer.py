@@ -155,6 +155,10 @@ class ProfilingTrainer(Trainer):
                 )
             super().train(mini_epoch)
 
+    def _prefetch_annotator(self):
+        """nvtx ranges `prefetch_next_batch`/`prefetch_to_device` in the prefetch thread."""
+        return self.annotate
+
     def train_batches(self, dataset_iter: Iterator) -> Iterator[tuple[int, ModelBatch]]:
         """Measure every training step, and trace the profiled stretch of them."""
         if self.step_timing:
