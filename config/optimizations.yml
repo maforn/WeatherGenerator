@@ -326,3 +326,11 @@ stream_read_ahead_first_window: False
 # data loader: the batch's NaN check stops at the first target value that is not NaN, instead
 # of concatenating each stream's target tokens and testing all of them (same answer)
 target_nan_first_value: True
+
+# data loader (with source_direct_build): the workers send only the real points of the source
+# tokens, with their number per token and each token's padding row; the stream embedding pads
+# them on the GPU (in each chunk's checkpoint with embed_checkpoint_per_chunk). The embedding gets
+# the same padded tokens (bits, dtype, shape); less host and shared memory and a smaller
+# host-to-device copy. Off until a JUPITER run shows the same loss
+# requires: source_direct_build (ignored without it)
+source_tokens_unpadded: False

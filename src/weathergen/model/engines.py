@@ -17,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
+from weathergen.datasets.packed_tokens import PackedTokens
 from weathergen.model.attention import (
     MultiCrossAttentionHead,
     MultiCrossAttentionHeadVarlen,
@@ -177,8 +178,12 @@ class EmbeddingEngine(torch.nn.Module):
 
             # with source_tokens_on_cpu the tokens are copied to the GPU here, also in the
             # recompute of the encoder's checkpoint around this engine, so no copy is kept
-            sdata = torch.cat([s.to(tokens_all.device, non_blocking=True) for s in sdata])
-            sdata = sdata.to(tokens_all.dtype)
+            if any(isinstance(s, PackedTokens) for s in sdata):
+                # source_tokens_unpadded: only the rows sent are copied; the embedding pads them
+                sdata = PackedTokens.cat(sdata, tokens_all.device, tokens_all.dtype)
+            else:
+                sdata = torch.cat([s.to(tokens_all.device, non_blocking=True) for s in sdata])
+                sdata = sdata.to(tokens_all.dtype)
             # skip empty stream
             if sdata.numel() == 0:
                 continue

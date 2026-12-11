@@ -7,6 +7,7 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
+import dataclasses
 from concurrent.futures import ThreadPoolExecutor
 
 import astropy_healpix as hp
@@ -15,6 +16,7 @@ import torch
 from numpy.typing import NDArray
 
 from weathergen.common.io import IOReaderData
+from weathergen.datasets.packed_tokens import PackedTokens
 from weathergen.train.utils import TRAIN, Stage
 
 # value of NaN entries of the source tokens
@@ -55,7 +57,7 @@ def _pin_tensor(tensor: torch.Tensor) -> torch.Tensor:
     torch.Tensor
         The pinned tensor.
     """
-    return tensor.pin_memory() if isinstance(tensor, torch.Tensor) else tensor
+    return tensor.pin_memory() if isinstance(tensor, torch.Tensor | PackedTokens) else tensor
 
 
 def _pin_tensor_list(tensor_list: list) -> list:
@@ -264,7 +266,7 @@ class StreamData:
         ss_cells : list( number of healpix cells )
             [ torch.Tensor( tokens per cell, token size, number of channels) ]
             or the stacked tensor with NaN already replaced by SOURCE_MASK_VALUE
-            (`source_direct_build`)
+            (`source_direct_build`), or that tensor as PackedTokens (`source_tokens_unpadded`)
 
         Returns
         -------
@@ -279,7 +281,7 @@ class StreamData:
 
         self.source_raw[step] = ss_raw
         self.source_tokens_lens[step] = ss_lens
-        if isinstance(ss_cells, torch.Tensor):
+        if isinstance(ss_cells, torch.Tensor | PackedTokens):
             assert self.mask_value == SOURCE_MASK_VALUE
             self.source_tokens_cells[step] = ss_cells
         else:
@@ -290,7 +292,21 @@ class StreamData:
 
         # after the NaN masking, so the values equal those of a cast on the GPU; the tokens are
         # then smaller in shared memory, in host memory and in the host-to-device copy
-        if self.source_dtype is not None:
+        packed = self.source_tokens_cells[step]
+        if self.source_dtype is not None and isinstance(packed, PackedTokens):
+            # the rows as the tensor below (an elementwise cast), then the padding row and the
+            # padding coordinates
+            rows = packed.rows
+            if (
+                self.source_cast_threads > 1
+                and torch.get_num_threads() == 1
+                and rows.dtype != self.source_dtype
+                and rows.is_contiguous()
+            ):
+                rows = _cast_threads(rows, self.source_dtype, self.source_cast_threads)
+                packed = dataclasses.replace(packed, rows=rows)
+            self.source_tokens_cells[step] = packed.to(dtype=self.source_dtype)
+        elif self.source_dtype is not None:
             tokens = self.source_tokens_cells[step]
             if (
                 self.source_cast_threads > 1

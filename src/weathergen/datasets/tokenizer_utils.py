@@ -7,6 +7,7 @@ from astropy_healpix.healpy import ang2pix
 from torch import Tensor
 
 from weathergen.common.io import IOReaderData
+from weathergen.datasets.packed_tokens import PackedTokens, bits
 from weathergen.datasets.utils import (
     r3tos2,
     s2tor3,
@@ -601,6 +602,7 @@ def tokenize_apply_mask_source_direct(
     counts_bincount=False,
     nan_to_num=False,
     num_threads=0,
+    packed=False,
 ):
     """
     tokenize_apply_mask_source with the tokens written into one tensor
@@ -620,6 +622,8 @@ def tokenize_apply_mask_source_direct(
     (no kept tokens, tokens of different lengths, a channel mask) return what
     tokenize_apply_mask_source returns. With num_threads > 1 and one torch thread, the rows and
     tokens are built on that many threads (_source_tokens_threads, `source_build_threads`).
+    With packed, the same tokens come as PackedTokens, without their padding rows
+    (_source_tokens_packed, `source_tokens_unpadded`).
     """
 
     def original():
@@ -668,6 +672,21 @@ def tokenize_apply_mask_source_direct(
 
     times_enc = enc_time(rdata.datetimes, time_win)
     coords_padded = torch.cat([torch.zeros_like(rdata.coords[0]).unsqueeze(0), rdata.coords])
+    if packed:
+        tokens = _source_tokens_packed(
+            idxs_data,
+            token_size,
+            masked_points_per_cell,
+            times_enc,
+            coords_padded,
+            stream_id,
+            rdata,
+            hpy_verts_rots,
+            mask_value,
+            nan_to_num,
+            num_threads,
+        )
+        return tokens, tokens_per_cell
     if num_threads > 1 and torch.get_num_threads() == 1:
         tokens = _source_tokens_threads(
             idxs_data,
@@ -789,6 +808,122 @@ def _source_tokens_threads(
         list(pool.map(fill_rows, *_row_ranges(num_points)))
         list(pool.map(gather_tokens, *_row_ranges(len(idxs_data))))
     return tokens
+
+
+def _source_tokens_packed(
+    idxs_data,
+    token_size,
+    masked_points_per_cell,
+    times_enc,
+    coords_padded,
+    stream_id,
+    rdata,
+    hpy_verts_rots,
+    mask_value,
+    nan_to_num,
+    num_threads,
+):
+    """The tokens of tokenize_apply_mask_source_direct as PackedTokens (`source_tokens_unpadded`):
+    the real points of each token, the number of them and the token's padding row, instead of
+    the (tokens, token_size, channels) tensor.
+
+    The block of rows of all points (NaN masked) is built as there, and the rows sent are taken
+    from it with one gather. The local coordinates are computed by get_source_coords_local on all
+    token rows, padding included, in the same calls as there (one call, or the ranges of
+    _row_ranges on threads), so every value is the one of the padded tensor (elementwise
+    sin/cos/atan2 may round differently at other positions of a tensor). The padding rows of a
+    token are its padding point with the local coordinates of its cell; a token whose padding rows
+    do not all have the bits of its first one (possible in the scalar tail of a kernel), or whose
+    real points do not come first, is sent with all its rows. With num_threads > 1 and one torch
+    thread, the block of rows, the local coordinates and the gather run on threads, over the
+    ranges of _row_ranges."""
+    # the dtype torch.cat gives the tokens in tokenize_apply_mask_source (local coordinates are
+    # float32)
+    stream_ids = torch.full([1, 1], stream_id, dtype=torch.float32)
+    dtype = stream_ids.dtype
+    for field in (times_enc, rdata.geoinfos, rdata.data):
+        dtype = torch.promote_types(dtype, field.dtype)
+    num_times, num_geo = times_enc.shape[1], rdata.geoinfos.shape[1]
+    coords_cols = slice(1 + num_times, 3 + num_times)
+    geo_cols = slice(3 + num_times, 3 + num_times + num_geo)
+    threads = num_threads > 1 and torch.get_num_threads() == 1
+
+    # all fields of all points in one block of rows after the padding row, NaN masked
+    num_points = len(rdata.datetimes)
+    rows = torch.empty((num_points + 1, geo_cols.stop + rdata.data.shape[1]), dtype=dtype)
+    rows[0, 0] = stream_ids[0, 0]
+    rows[0, 1:] = 0.0
+
+    def fill_rows(a, b):
+        part = rows[1 + a : 1 + b]
+        part[:, 0] = stream_ids[0, 0]
+        part[:, 1 : 1 + num_times] = times_enc[a:b]
+        part[:, coords_cols] = 0.0
+        part[:, geo_cols] = rdata.geoinfos[a:b]
+        part[:, geo_cols.stop :] = rdata.data[a:b]
+        if nan_to_num:
+            torch.nan_to_num_(part, nan=mask_value, posinf=float("inf"), neginf=float("-inf"))
+        else:
+            part[torch.isnan(part)] = mask_value
+
+    # local coordinates of all token rows, padding included
+    num_slots = len(idxs_data)
+
+    def fill_coords(a, b):
+        part = get_source_coords_local(
+            coords_padded[idxs_data[a:b]], hpy_verts_rots, masked_points_per_cell, (a, b)
+        ).to(dtype)
+        part[torch.isnan(part)] = mask_value
+        coords_local[a:b] = part
+
+    if threads:
+        coords_local = torch.empty((num_slots, 2), dtype=dtype)
+        with ThreadPoolExecutor(num_threads) as pool:
+            list(pool.map(fill_rows, *_row_ranges(num_points)))
+            list(pool.map(fill_coords, *_row_ranges(num_slots)))
+    else:
+        fill_rows(0, num_points)
+        # one call on all rows, as in tokenize_apply_mask_source_direct
+        coords_local = get_source_coords_local(
+            coords_padded[idxs_data], hpy_verts_rots, masked_points_per_cell
+        ).to(dtype)
+        coords_local[torch.isnan(coords_local)] = mask_value
+
+    # the rows of each token sent: its real points (index > 0), which come first, or all rows
+    num_tokens = num_slots // token_size
+    real = (idxs_data > 0).view(num_tokens, token_size)
+    num_real = real.sum(1)
+    first_rows = torch.arange(token_size) < num_real.unsqueeze(1)
+    # the padding coordinates of each token: those of its first padding row (any row if none)
+    first_pad = (torch.arange(num_tokens), num_real.clamp(max=token_size - 1))
+    pad_coords = coords_local.view(num_tokens, token_size, 2)[first_pad]
+    # bitwise, both coordinates in one integer if they are float32
+    slot_bits = bits(coords_local)
+    if slot_bits.dtype == torch.int32:
+        slot_bits = slot_bits.view(torch.int64)
+    slot_bits = slot_bits.view(num_tokens, token_size, -1)
+    same_coords = (slot_bits == slot_bits[first_pad].unsqueeze(1)).all(2)
+    padded_as_sent = ((real == first_rows) & (real | same_coords)).all(1)
+    lens = torch.where(padded_as_sent, num_real, token_size)
+    slots = torch.nonzero((real | ~padded_as_sent.unsqueeze(1)).view(-1)).squeeze(1)
+    del real, first_rows, slot_bits, same_coords
+
+    # the rows sent, one gather from the block (padding rows of tokens sent whole take row 0)
+    src = idxs_data[slots]
+    sent = torch.empty((len(slots), rows.shape[1]), dtype=dtype)
+
+    def gather_rows(a, b):
+        torch.index_select(rows, 0, src[a:b], out=sent[a:b])
+        sent[a:b, coords_cols] = coords_local[slots[a:b]]
+
+    if threads:
+        with ThreadPoolExecutor(num_threads) as pool:
+            list(pool.map(gather_rows, *_row_ranges(len(slots))))
+    else:
+        gather_rows(0, len(slots))
+    pad_row = rows[0].clone()
+
+    return PackedTokens(sent, lens, pad_coords, pad_row, coords_cols.start, token_size)
 
 
 def tokenize_apply_mask_target(

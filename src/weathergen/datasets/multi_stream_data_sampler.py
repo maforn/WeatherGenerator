@@ -67,6 +67,20 @@ def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
     return get_dtype(cf.mixed_precision_dtype)
 
 
+def get_source_tokens_unpadded(cf: Config) -> bool:
+    """
+    ``source_tokens_unpadded``: the workers send the source tokens without their padding rows
+    (PackedTokens), and the stream embedding pads them on the GPU. It is a form of the direct
+    build, so it needs ``source_direct_build``; without it the key is ignored.
+    """
+    if not cf.get("source_tokens_unpadded", False):
+        return False
+    if not cf.get("source_direct_build", False):
+        logger.warning("source_tokens_unpadded is ignored: it needs source_direct_build")
+        return False
+    return True
+
+
 def set_loader_worker_threads(num_threads: int) -> None:
     """In a loader worker, run torch ops on num_threads threads (PyTorch starts every worker with
     one); 0, or outside a worker, changes nothing (loader_worker_num_threads)"""
@@ -262,6 +276,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             hpy_sort_chunks=cf.get("hpy_sort_chunks", False),
             hpy_splits_masked=cf.get("hpy_splits_masked", False),
             reader_tensors_no_copy=cf.get("reader_tensors_no_copy", False),
+            source_tokens_unpadded=get_source_tokens_unpadded(cf),
         )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))

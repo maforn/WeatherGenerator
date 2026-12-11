@@ -112,6 +112,7 @@ class TokenizerMasking(Tokenizer):
         hpy_sort_chunks: bool = False,
         hpy_splits_masked: bool = False,
         reader_tensors_no_copy: bool = False,
+        source_tokens_unpadded: bool = False,
     ):
         super().__init__(healpix_level)
         # each of the two target calls computes only the fields its caller uses
@@ -145,6 +146,8 @@ class TokenizerMasking(Tokenizer):
         self.hpy_splits_masked = hpy_splits_masked
         # tensors on the readers' arrays instead of copies of them (see readerdata_to_torch)
         self.reader_tensors_no_copy = reader_tensors_no_copy
+        # with source_direct_build, the source tokens without their padding rows (PackedTokens)
+        self.source_tokens_unpadded = source_tokens_unpadded
         self.masker = masker
         self.rng = None
         self.token_size = None
@@ -276,7 +279,8 @@ class TokenizerMasking(Tokenizer):
 
         if self.source_direct_build:
             (mask_tokens, mask_channels) = _cell_to_token_mask_repeat(idxs_cells_lens, cell_mask)
-            # a tensor (tokens, token_size, channels) with NaN masked, or the token list
+            # a tensor (tokens, token_size, channels) with NaN masked (PackedTokens with
+            # source_tokens_unpadded), or the token list
             return tokenize_apply_mask_source_direct(
                 idxs_cells,
                 idxs_cells_lens,
@@ -291,6 +295,7 @@ class TokenizerMasking(Tokenizer):
                 counts_bincount=self.masked_counts_bincount,
                 nan_to_num=self.source_nan_to_num,
                 num_threads=self.source_build_threads,
+                packed=self.source_tokens_unpadded,
             )
 
         (mask_tokens, mask_channels) = self.cell_to_token_mask(

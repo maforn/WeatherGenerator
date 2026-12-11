@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from weathergen.datasets.packed_tokens import PackedTokens, padded
 from weathergen.model.attention import MultiSelfAttentionHead
 from weathergen.model.layers import MLP
 
@@ -166,13 +167,18 @@ class StreamEmbedTransformer(torch.nn.Module):
         if self.checkpoint_chunks and self.num_chunks > 1 and x_in.shape[0] > 1:
             # the patch embedding and positional encoding run inside each chunk's checkpoint
             # too (both are per patch), so nothing of the size of the whole stream is kept: the
-            # backward rebuilds one chunk at a time
+            # backward rebuilds one chunk at a time (with source_tokens_unpadded, PackedTokens
+            # input: the padding too)
             chunks = [c for c in x_in.tensor_split(self.num_chunks) if c.shape[0] > 0]
             x = torch.cat([checkpoint(self._embed_layers, c, use_reentrant=False) for c in chunks])
             return self._readout(x)
 
         # embed provided input data
-        x = peh(checkpoint(self.embed, x_in.transpose(-2, -1), use_reentrant=False))
+        if isinstance(x_in, PackedTokens):
+            # source_tokens_unpadded: padded inside the checkpoint, which keeps the PackedTokens
+            x = peh(checkpoint(self._embed_padded, x_in, use_reentrant=False))
+        else:
+            x = peh(checkpoint(self.embed, x_in.transpose(-2, -1), use_reentrant=False))
 
         # Patches (dim 0) are embedded independently (the attention is over the channels of
         # one patch), so the layers can run over chunks of patches to bound the memory spike.
@@ -236,8 +242,11 @@ class StreamEmbedTransformer(torch.nn.Module):
         out = torch.baddbmm(b, x.transpose(0, 1), w)
         return out.transpose(0, 1).flatten(-2, -1)
 
+    def _embed_padded(self, x_in):
+        return self.embed(x_in.unpad().transpose(-2, -1))
+
     def _embed_layers(self, x_in):
-        x = positional_encoding_harmonic(self.embed(x_in.transpose(-2, -1)))
+        x = positional_encoding_harmonic(self.embed(padded(x_in).transpose(-2, -1)))
         return self._layers(x)
 
     def _layers(self, x):
@@ -247,7 +256,7 @@ class StreamEmbedTransformer(torch.nn.Module):
 
     def forward_columns(self, x_in):
         # embed provided input data
-        x = positional_encoding_harmonic(self.embed(x_in))
+        x = positional_encoding_harmonic(self.embed(padded(x_in)))
 
         for layer in self.layers:
             x = layer(x)
@@ -281,6 +290,12 @@ class StreamEmbedLinear(torch.nn.Module):
         self.layer = torch.nn.Linear(dim_in, dim_out)
 
     def forward(self, x):
+        if isinstance(x, PackedTokens):
+            # source_tokens_unpadded: padded inside the checkpoint, which keeps the PackedTokens
+            return checkpoint(self._layer_padded, x, use_reentrant=False).unsqueeze(0)
         x = checkpoint(self.layer, x.flatten(-2, -1), use_reentrant=False).unsqueeze(0)
 
         return x
+
+    def _layer_padded(self, x):
+        return self.layer(x.unpad().flatten(-2, -1))
