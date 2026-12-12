@@ -41,6 +41,7 @@ SNAP=(profiling.wait_iteration=1 profiling.warmup_iteration=1 profiling.active_i
     || { echo "../weathergen-configs is not at b7fb5c40"; exit 1; }
 # the Python of the shared .venv (Stages/2025 module), as `make` on dphpc/dev
 export UV_PYTHON_PREFERENCE=only-system
+export PATH="$HOME/.local/bin:$PATH"  # uv (the launcher runs with `uv run --script`)
 type module > /dev/null 2>&1 || . "$LMOD_ROOT/lmod/init/bash"
 module load Stages/2025 GCCcore/.13.3.0 Python/3.12.3 > /dev/null 2>&1 || exit 1
 touch $D/submitted.tsv; mkdir -p $D/submit_logs
