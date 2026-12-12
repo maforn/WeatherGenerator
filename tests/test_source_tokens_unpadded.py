@@ -568,24 +568,33 @@ def test_to_device_and_pin_memory():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 def test_checkpoint_restores_the_gpu_random_state():
     """dropout inside a checkpoint with PackedTokens as its only argument: the recompute draws the
-    same mask as the forward (the gradient equals the one without checkpoint)"""
+    same mask as the forward (the gradient equals the one without checkpoint); without restoring
+    the random state it would not"""
     on = _engine_input(_parts(True, True, torch.bfloat16), "cuda", torch.float32)
     weight = torch.randn(on.shape[2], 8, device="cuda", requires_grad=True)
 
     def embed(x):
-        return torch.nn.functional.dropout(padded(x) @ weight, 0.5).square().sum()
+        # the synthetic tokens hold NaN, inf and the largest float32 (SPECIAL): bounded first,
+        # so that the gradient is finite and comparable
+        x = torch.tanh(torch.nan_to_num(padded(x), nan=0.0, posinf=0.0, neginf=0.0))
+        return torch.nn.functional.dropout(x @ weight, 0.5).sum()
 
-    grads = []
-    for use_checkpoint in (False, True):
+    def grad(use_checkpoint, preserve_rng_state=True):
         torch.cuda.manual_seed(0)
         loss = (
-            torch.utils.checkpoint.checkpoint(embed, on, use_reentrant=False)
+            torch.utils.checkpoint.checkpoint(
+                embed, on, use_reentrant=False, preserve_rng_state=preserve_rng_state
+            )
             if use_checkpoint
             else embed(on)
         )
-        (grad,) = torch.autograd.grad(loss, weight)
-        grads.append(grad)
-    assert torch.equal(*grads)
+        (g,) = torch.autograd.grad(loss, weight)
+        return g
+
+    plain = grad(False)
+    assert torch.isfinite(plain).all()
+    assert torch.equal(plain, grad(True))
+    assert not torch.equal(plain, grad(True, preserve_rng_state=False))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
