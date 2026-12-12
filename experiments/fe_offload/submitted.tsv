@@ -1,0 +1,10 @@
+baseline_per_layer	wl8kr5iv	snap	3212741	2026-12-12 18:51:22
+offload_inputs_per_layer	rws4heaq	snap	3212747	2026-12-12 18:51:45
+hybrid_keep_all	vcrnh3df	snap	3212761	2026-12-12 18:51:50
+hybrid_keep_flash_inputs	q4bb1lr3	snap	3212763	2026-12-12 18:51:58
+hybrid_keep_proj_outputs	tl1e12k8	snap	3212765	2026-12-12 18:52:05
+baseline_per_layer	z1woeeos	time	3212771	2026-12-12 18:52:20
+offload_inputs_per_layer	n90u839d	time	3212774	2026-12-12 18:52:25
+hybrid_keep_all	bm1bcn69	time	3212779	2026-12-12 18:52:30
+hybrid_keep_flash_inputs	xksvl5sp	time	3212787	2026-12-12 18:52:36
+hybrid_keep_proj_outputs	p3p7piy5	time	3212793	2026-12-12 18:52:41

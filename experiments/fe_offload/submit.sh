@@ -9,10 +9,12 @@
 # healpix level 5, width 2048, 16 FE blocks, 2 forecast steps), all our options
 # (config/optimizations.yml), and the forecast-engine checkpointing of its row in runs.tsv.
 # Layout next to WeatherGenerator: ../weathergen-configs (b7fb5c40, as in Matteo's notes) and
-# ../WeatherGenerator-private (main; launched as `make train` on dphpc/dev did). Unlike the launcher
-# branch of Matteo's notes (fs/launch-copy-weathergen-configs), main does not copy
-# weathergen-configs next to the staged code, so streams_directory is given as an absolute path,
-# and it has no --io-timing-memory / --mem: fetch.sh takes the host memory from sacct (MaxRSS).
+# ../WeatherGenerator-private. With the launcher of Matteo's notes (fs/launch-copy-weathergen-configs,
+# b280e289), which copies weathergen-configs next to the staged code and has --io-timing-memory,
+# the runs launch as in his notes: host memory (PSS per process, every second) in
+# logs/<run_id>/profiling/io_timing/. With an older launcher (main dffaf54, used for the snap runs
+# of 2026-12-12) streams_directory is given as an absolute path and only sacct's MaxRSS is left.
+# submitted.tsv records the launcher commit of every run.
 #
 # Uses the shared .venv (--link-venv): start reset_venv.sh in tmux afterwards (see README).
 set -u
@@ -21,9 +23,7 @@ D=experiments/fe_offload
 KIND=${KIND:-all}
 # all runs: same seed and batches; 4 workers per GPU as in Matteo's notes (the GPU step is
 # measured without the data wait)
-CONFIGS=$(cd .. && pwd)/weathergen-configs
-COMMON=(streams_directory=$CONFIGS/streams/era5_georing_avhrr_synop_highres_2/
-        data_loading.num_workers=4 data_loading.rng_seed=1794328803
+COMMON=(data_loading.num_workers=4 data_loading.rng_seed=1794328803
         profiling.enabled=True profiling.stop_after_profiling=True
         profiling.pytorch_profiler.enabled=False profiling.repeat=1)
 # timing: 40 steps, one line per step and rank (wait_ms, step_ms, peak GPU memory)
@@ -44,6 +44,14 @@ export UV_PYTHON_PREFERENCE=only-system
 export PATH="$HOME/.local/bin:$PATH"  # uv (the launcher runs with `uv run --script`)
 type module > /dev/null 2>&1 || . "$LMOD_ROOT/lmod/init/bash"
 module load Stages/2025 GCCcore/.13.3.0 Python/3.12.3 > /dev/null 2>&1 || exit 1
+LAUNCHER=../WeatherGenerator-private/hpc/launch-slurm.py
+LAUNCHER_COMMIT=$(git -C ../WeatherGenerator-private rev-parse --short=8 HEAD)
+if grep -q -- '"--io-timing-memory"' $LAUNCHER; then
+    LAUNCH_EXTRA=(--io-timing-memory)
+else
+    LAUNCH_EXTRA=()
+    COMMON+=(streams_directory=$(cd .. && pwd)/weathergen-configs/streams/era5_georing_avhrr_synop_highres_2/)
+fi
 touch $D/submitted.tsv; mkdir -p $D/submit_logs
 while IFS='|' read -r label rid kind options; do
     [ "$label" = label ] && continue
@@ -51,8 +59,8 @@ while IFS='|' read -r label rid kind options; do
     grep -q "	$rid	" $D/submitted.tsv && continue
     if [ "$kind" = time ]; then EXTRA=("${TIME[@]}"); else EXTRA=("${SNAP[@]}"); fi
     # shellcheck disable=SC2086  # options: space-separated key=value pairs
-    ../WeatherGenerator-private/hpc/launch-slurm.py \
-        --nodes 1 --time 00:30:00 --no-register --link-venv \
+    $LAUNCHER \
+        --nodes 1 --time 00:30:00 --no-register --link-venv "${LAUNCH_EXTRA[@]}" \
         --run-id "$rid" \
         --base-config ../weathergen-configs/performance/base_performance_config.yml \
         --config config/optimizations.yml \
@@ -63,7 +71,8 @@ while IFS='|' read -r label rid kind options; do
         echo "$(date '+%F %T') FAILED $label/$kind ($rid), see $D/submit_logs/$rid.log" | tee -a $D/submit.log
         continue
     fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$label" "$rid" "$kind" "$job" "$(date '+%F %T')" >> $D/submitted.tsv
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$rid" "$kind" "$job" "$(date '+%F %T')" \
+        "$LAUNCHER_COMMIT" >> $D/submitted.tsv
     echo "$(date '+%F %T') submitted $label/$kind ($rid) as job $job" | tee -a $D/submit.log
 done < <(tr '\t' '|' < $D/runs.tsv)
 echo "$(date '+%F %T') DONE" | tee -a $D/submit.log

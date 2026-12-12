@@ -35,8 +35,9 @@ checkpoints, and how much host memory do they take?
 
 - Two kinds per label (`runs.tsv`, column `kind`):
   - `time`: 40 steps, per-step line with `wait_ms`, `step_ms`, peak allocated/reserved GPU memory
-    (measurement-only commit `40a3ff9e`, Matteo's port of Florian's step timing), peak host memory
-    per job step from `sacct` (MaxRSS).
+    (measurement-only commit `40a3ff9e`, Matteo's port of Florian's step timing), host memory of
+    every process every second (`--io-timing-memory`, node-wide PSS with
+    `scripts/analyze_io_memory.py`).
   - `snap`: CUDA allocator snapshot of step 3 (wait 1, warmup 1, active 1), as Matteo's memory runs:
     where the peak is, and the FE backward burst.
 
@@ -71,11 +72,21 @@ git checkout jonah/fe-combined-checkpoint-and-offload
 jutil env activate -p e-ext-2025e01-128   # BUDGET_ACCOUNTS
 ```
 
-`WeatherGenerator-private` stays on `main` (the launcher branch of Matteo's notes needs GitLab
-credentials): `submit.sh` passes `streams_directory` as an absolute path, which that branch
-handled by copying `weathergen-configs`, and takes host memory from `sacct` instead of
-`--io-timing-memory`. The branch carries the code, Matteo's measurement-only step-timing port (`8fcaf007`, from
+The branch carries the code, Matteo's measurement-only step-timing port (`8fcaf007`, from
 `40a3ff9e`, off by default) and this folder.
+
+## Launchers used (2026-12-12)
+
+- `snap` runs: `WeatherGenerator-private` `main` at `dffaf54` (the JUPITER clone then):
+  `streams_directory` given as an absolute path to the same `weathergen-configs` checkout (that
+  launcher does not copy it next to the staged code), no host-memory sampling (only `sacct` MaxRSS).
+  GPU memory, which these runs measure, does not depend on the launcher.
+- `time` runs: Matteo's launcher, `fs/launch-copy-weathergen-configs` at `b280e289` (pushed to the
+  JUPITER clone from a local clone; JUPITER has no GitLab key), launched as in his notes with
+  `--io-timing-memory`: host PSS of every process every second in
+  `logs/<run_id>/profiling/io_timing/`. A first submission with `dffaf54` (run ids `z1woeeos`,
+  `n90u839d`, `bm1bcn69`, `xksvl5sp`, `p3p7piy5`) was cancelled before it started.
+- `submitted.tsv` records the launcher commit of every run (6th column).
 
 ## Launch
 
