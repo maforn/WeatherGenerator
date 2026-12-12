@@ -1,0 +1,339 @@
+# Final runs, 12 Dec: run set E = k1_exact without release_yielded_batch.
+# Made from k1_exact.yml; the keys marked 'off here' are commented out (missing = original path).
+# A full copy, used instead of optimizations.yml (the launcher's MLflow upload refuses a key set twice).
+# Opt-in GPU memory optimizations. Every flag is off when missing, so the default config is
+# unchanged; pass this file with --config (or single flags with --options) to turn them on.
+# On the lowres operan config (DPHPC fork), the first three together: peak 28.93 instead of
+# 31.69 GiB per GPU, same losses.
+
+# one activation checkpoint per attention + MLP block instead of per layer
+# (forecast engine and local assimilation)
+checkpoint_per_block: True
+
+# with checkpoint_per_block: this many attention + MLP blocks share one forecast-engine
+# checkpoint (off when missing: 1)
+fe_blocks_per_checkpoint: 2
+
+# one checkpoint per forecast step around the forecast engine (non-diffusion path): only the
+# step input is kept until the backward (one more forecast-engine forward per step)
+fe_checkpoint_per_step: True
+
+# decoder (PerceiverIOCoordConditioning): project keys/values once per cell, then select each
+# cell's 9 neighbours by index instead of copying them
+decoder_gather_after_kv_projection: True
+
+# source tokens in the mixed-precision dtype, as the embedding uses them: converted in the
+# data loader workers (smaller in shared memory and the host-to-device copy) and kept so on
+# the GPU
+source_tokens_in_mixed_precision: True
+
+# data loader: convert the source tokens to that dtype on this many threads in each worker, each
+# on a range of the tokens; same values (needs one torch thread per worker)
+source_cast_threads: 4
+
+# target coordinates in the mixed-precision dtype, converted in the data loader workers, for
+# streams with a linear coordinate embedding: the embedding and the decoder's AdaLayerNorms cast
+# them to it first anyway (smaller in shared memory, in the host-to-device copy and on the GPU,
+# where under FSDP the decoder units still make an fp32 copy in each forward)
+target_coords_in_mixed_precision: True
+
+# keep the source tokens in pinned CPU memory; the embedding copies them to the GPU when it
+# runs (also in the recompute), so no GPU copy of the input batch is kept through the step
+source_tokens_on_cpu: True
+
+# one checkpoint around each local-assimilation chunk, inside the baseline's checkpoint of
+# the whole local assimilation (one more local forward)
+ae_local_checkpoint_outer: False
+
+# local-to-global adapter: pass the local tokens (keys/values) to checkpoint positionally, so
+# the checkpoint of the whole local assimilation frees them after the forward instead of
+# keeping them until the backward (same math)
+ae_adapter_kv_positional: True
+
+# K1 of the hackathon stack (both keys together): the global assimilation blocks without their
+# own checkpoints (the checkpoint around the whole engine stays: the backward runs them once
+# instead of twice), and no checkpoint around the whole local assimilation (local engine,
+# local-to-global adapter, query aggregation: one forward of it less; the checkpoints inside it
+# keep their inputs until the backward instead)
+# off here until decided: with assimilate_local_no_checkpoint, ae_adapter_kv_positional frees
+# nothing (the local tokens are kept until the backward), and with ae_local_checkpoint_outer the
+# local engine stays under its per-chunk checkpoint (the hackathon's K1 keeps the inputs of the
+# local engine's blocks, as here only with ae_local_checkpoint_outer False)
+ae_global_blocks_no_checkpoint: True
+assimilate_local_no_checkpoint: True
+
+# run the stream-embedding layers over this many chunks of patches (bounds the backward burst;
+# 4 measured on the lowres operan config)
+embed_num_chunks: 4
+
+# with embed_num_chunks > 1: one checkpoint per chunk of patches, patch embedding included, so
+# the backward rebuilds one chunk at a time
+embed_checkpoint_per_chunk: True
+
+# copy the embedded tokens into cell order with index_copy_ (1D index) instead of scatter_
+embed_index_copy: True
+
+# stream-embedding readout: each channel's final norm runs inside the checkpoint of its
+# unembedding, so the backward recomputes it per channel instead of keeping its float32 input
+# and output for all channels
+# requires: embed_orientation "channels" and embed_unembed_mode "block", the only readout with
+# a checkpoint per channel (with any embed_num_chunks); no effect otherwise
+embed_readout_norm_in_checkpoint: True
+
+# stream embedding, 'block' readout: all channels in one LayerNorm and one batched matmul
+# (baddbmm) over the stacked per-channel weights instead of a loop over the channels; its one
+# checkpoint holds the norm too, so it replaces the readout of embed_readout_norm_in_checkpoint
+embed_readout_batched: True
+
+# run the decoder over this many groups of cells (smaller flash-attn backward scratch;
+# 2 measured on the lowres operan config)
+decoder_num_chunks: 2
+
+# with decoder_num_chunks > 1: the prediction head runs on each decoder chunk, so neither the
+# decoder output of all chunks (a float32 cat) nor its gradient is built
+decoder_pred_head_in_chunk: True
+
+# with decoder_num_chunks > 1: each decoder chunk embeds its own target coordinates, so the
+# coordinate tokens of all chunks and their gradient are not built
+# requires: embed_target_coords net "linear" (as in all stream configs); no effect otherwise
+decoder_tc_tokens_in_chunk: True
+
+# LayerNorms that feed a Linear or flash attention run in the autocast dtype instead of float32,
+# without the casts up and back down around them (AdaLN norms too with layernorm_bf16_adaln);
+# with embed_readout_batched the stream-embedding readout norms still run in float32
+layernorm_bf16: True
+
+# LayerNorms as multi-row Triton kernels, forward and backward, on CUDA (fast for the small q/k
+# norms): plain torch.nn.LayerNorm in float32, those of layernorm_bf16 in the autocast dtype;
+# off when missing: "torch", the PyTorch LayerNorm
+layernorm_impl: triton
+
+# 2D RoPE: the cos/sin tables computed once per coordinate tensor (the coordinate buffers of the
+# global and forecast engines: once per run) and applied to q and k with one Triton kernel per
+# tensor and pass that rounds like the eager ops (same values); off when missing: "eager"
+# requires: rope_2D (off in default_config.yml); no effect otherwise
+rope_impl: fused
+
+# AdaLayerNorm modulation norm(x) * (1 + scale) + shift as one Triton kernel per pass instead of
+# three (backward: five), same values; written in the autocast dtype where its only consumer is
+# one Linear (the MLP pre-norm, the cross-attention query norm)
+adaln_fused: True
+
+# free each step's batch, predictions, targets and loss and run gc.collect() at the end of
+# the step, before the next batch is copied to the GPU
+train_gc_collect_every_step: True
+
+# gc.collect() and gc.freeze() at the start of each epoch, before the data loader starts: the model,
+# optimizer, data sampler and imported modules are no longer walked by each garbage collection (the
+# per-step one above and the automatic ones); frozen objects are never collected
+train_gc_freeze: True
+
+# Python's GC: no automatic full collections in training, one at the end of each step (the one of
+# train_gc_collect_every_step if on; forked loader workers keep CPython's automatic ones);
+# profiled runs drop the batch's and loss's nvtx wrappers
+python_gc_collect_every: 1
+python_gc_break_nvtx_cycles: True
+
+# training: a background thread takes the next batch from the data loader, pins it (memory_pinning)
+# and copies it to the GPU on a copy stream while the current step runs, instead of the training
+# loop doing it between steps; the same batches in the same order. Costs one more batch on the
+# GPU (without its source tokens with source_tokens_on_cpu): the next batch is there during the
+# step, before train_gc_collect_every_step frees the current one at its end. Validation unchanged
+prefetch_to_device: True
+
+# free the step's target tokens and coordinates, predictions and targets before the backward
+# instead of keeping them through it (Physical target_and_aux_calc only; not on the steps that
+# compute the collapse metrics)
+release_targets_before_backward: True
+
+# free the gradients after the optimizer and EMA step instead of before the next backward, so
+# they are not kept through the next forward (lower peak only when the peak is in the forward)
+zero_grad_after_step: True
+
+# data loader: each of the two target tokenizer calls computes only the fields its caller
+# uses (values or coordinates)
+target_requested_fields_only: True
+
+# data loader: when every row is valid (NaN filter) or in the time window (obs), keep views
+# instead of copies; needs readers that return new arrays on every call (anemoi, obs)
+skip_all_valid_filter_copy: True
+
+# data loader: obs streams read only the rows of the time window when they come first in the
+# block (time-ordered streams; the block ends with the rows at the window end); same arrays. With
+# skip_all_valid_filter_copy the time mask then copies nothing
+obs_read_window_rows: True
+
+# data loader: obs streams split the columns of the read block with np.take, which gives the same
+# arrays in row-major order (as zarr's oindex), about 3x faster than numpy fancy indexing
+obs_columns_take: True
+
+# data loader: when one reader of a stream has points in the window (e.g. one obs file), its
+# arrays are used as they are instead of concatenating the readers (a copy); the same arrays
+skip_single_reader_combine: True
+
+# data loader: the tokenizer makes the tensors of the read points on the readers' arrays
+# (torch.from_numpy) instead of copying them (torch.tensor); the same tensors
+reader_tensors_no_copy: True
+
+# data loader: torch ops of each loader worker on this many threads (PyTorch starts workers with
+# one thread); 0 here: it hangs forked workers (training), and the threaded loader options need
+# one torch thread
+loader_worker_num_threads: 0
+
+# data loader: normalize the geoinfos of all channels at once, in place, when they and their
+# statistics have the same dtype (same values as the loop over channels)
+normalize_geoinfos_in_place: True
+
+# data loader: the ERA5 variable selection and the in-place normalization of the readers run as
+# torch ops, on the torch threads of the worker (loader_worker_num_threads); same values
+reader_torch_ops: True
+
+# data loader: with obs_columns_take, split the columns on this many threads in each worker, each on
+# a range of rows; same arrays
+obs_columns_take_threads: 4
+
+# data loader: anemoi targets with max_num_targets (ERA5) keep only the subsampled rows while
+# reading, before the channel selection copies all rows of the window; the same rows, the same
+# random draw
+target_subsample_in_reader: True
+
+# data loader: normalize the data and geoinfos of the readers in place on this many threads in each
+# worker, each on a range of rows (not with reader_torch_ops); same values
+normalize_threads: 4
+
+# data loader: count the masked tokens and points per cell with one bincount
+masked_counts_bincount: True
+
+# data loader: encode the source times once per run of equal times and repeat the rows, instead of
+# once per point (same values)
+fast_time_encoding: True
+
+# data loader: in training the target tokenizer skips the inverse point order (a cat and a sort of
+# all target points), which StreamData drops in training; validation and inference keep it
+skip_train_inverse_indices: True
+
+# data loader: the source tokens of a stream are written into one tensor with one gather and NaN
+# masked there, instead of a gather per field, a split into tokens and a stack (same tokens)
+source_direct_build: True
+
+# data loader (with source_direct_build): NaN masking of those tokens with one torch.nan_to_num_
+# pass instead of a boolean-mask assignment (same values)
+source_nan_to_num: True
+
+# data loader: the target local coordinates of all points of each anemoi target grid are computed
+# once, before the workers start, and each target window takes the rows of its points (same values)
+target_coords_table: True
+
+# data loader (with source_direct_build): build those tokens on this many threads in each worker,
+# on ranges of rows aligned to the vector width; same tokens (needs one torch thread per worker:
+# with loader_worker_num_threads the build stays serial)
+source_build_threads: 4
+
+# data loader: the NaN filter of the readers' rows checks the geoinfos one column at a time
+# instead of with any() over each short row (the same rows)
+nan_filter_by_column: True
+
+# data loader: the NaN filter of the readers' rows first looks for any NaN with one min per array;
+# without one it keeps every row without a NaN mask of each row (the same rows)
+nan_filter_any_first: True
+
+# data loader (with target_subsample_in_reader): the kept rows of an anemoi target window are
+# copied one selected variable at a time, a chunk of rows at a time, on this many threads in each
+# worker (the same arrays)
+target_subset_take_threads: 4
+
+# EMA weights in pinned CPU memory
+# requires: FSDP (with_ddp and with_fsdp, several GPUs) and validate_with_ema enabled
+# (otherwise there is no EMA model)
+ema_on_cpu: True
+
+# weights, gradients and AdamW states in pinned CPU memory; the optimizer step runs on the CPU
+# with fsdp_cpu_offload_num_threads torch threads; no GradScaler (bf16 only)
+# requires: FSDP (with_ddp and with_fsdp, several GPUs)
+fsdp_cpu_offload: True
+fsdp_cpu_offload_num_threads: 16
+
+# data loader: the sampler drops its reference to each batch right after yielding it, so a
+# worker does not keep its previous batch while it builds the next one
+# release_yielded_batch: True  (off here)
+
+# one checkpoint around each call of the decoder (per decoder chunk and forecast step): only
+# the call's input is kept until the backward instead of every decoder block's input, for one
+# more forward of the decoder
+decoder_checkpoint_outer: True
+
+# each stream embedding as its own FSDP unit (fp32): its gathered weights are freed after the
+# embedding instead of staying on every GPU until the end of the backward (root FSDP group)
+# requires: FSDP (with_ddp and with_fsdp, several GPUs)
+fsdp_shard_embeds: True
+
+# run the local assimilation over this many chunks of cells per input step and sample instead
+# of 2 (HEALPix level <= 5) or 8: the flash-attn varlen backward pads every cell to 128 rows, so
+# its buffer scales with the cells per call (6.30 GiB with 2 chunks in a snapshot of set 004
+# with decoder_checkpoint_outer); 8 not measured yet. Only cells with tokens are chunked, and
+# every rank makes the smallest number of chunks over the ranks
+ae_local_num_chunks: 8
+
+# target coordinates of a batch with one sample are used as they are, not copied by a torch.cat
+# that the checkpoint of the coordinate embedding keeps alive for the backward (same values)
+target_coords_no_copy: True
+
+# with fsdp_shard_embeds: the linear stream embeddings gather their weights in bf16 (the cast
+# autocast makes anyway) and reduce their gradients in fp32: half the gathered weights and
+# gradients, same results
+# requires: fsdp_shard_embeds, with_mixed_precision and mixed_precision_dtype bf16
+fsdp_shard_embeds_bf16: True
+
+# reshard each stream embedding and reduce-scatter its gradients right after its own backward,
+# not in FSDP's callback at the end of the backward (the embedding inputs do not require grad):
+# its gathered weights and full gradients are freed earlier, same gradients
+# requires: fsdp_shard_embeds
+fsdp_shard_embeds_early_reduce: True
+
+# data loader: the cyclic garbage collector is paused while a batch is built; its many small
+# objects set off hundreds of collections per batch, while reference counting frees them anyway
+get_batch_gc_pause: True
+
+# data loader: order the points of each healpix cell (hpy_cell_splits) with one stable sort of
+# one uint64 key instead of np.lexsort of two keys; same order, about twice as fast
+hpy_sort_key: True
+
+# data loader: compute the healpix cell ids of the points (hpy_cell_splits) on this many threads
+# in each worker, on chunks of the points; same cell ids
+hpy_ang2pix_threads: 4
+
+# data loader: with hpy_sort_key, sort the points on this many threads in each worker, each on
+# whole cells after a radix sort by cell; same order
+hpy_sort_threads: 4
+
+# data loader: with hpy_sort_key and as many hpy_ang2pix_threads as hpy_sort_threads, those
+# threads compute the cell ids and group the points by cell chunk by chunk, then sort each range
+# of cells; same order
+hpy_sort_chunks: True
+
+# data loader: the points sorted by healpix cell are placed into their token slots with one boolean
+# mask (hpy_splits), and without padding split with no buffer; same tokens and lengths
+hpy_splits_masked: True
+
+# data loader: tokenize_spacetime (the ERA5 source) keeps only the coordinates of each time step,
+# the only field the tokenization reads, and with one time step no mask at all; same tokens
+tokenize_spacetime_coords_only: True
+
+# data loader: the reads of the next stream run on a thread while a stream is read, tokenized and
+# built; the same windows, reads and random draws in the same order (teacher windows read in place)
+stream_read_ahead: True
+# True: only the first window of the next stream is read ahead, the others in place; the worker
+# holds less (one ERA5 target window instead of two) and hides a bit less
+stream_read_ahead_first_window: False
+
+# data loader: the batch's NaN check stops at the first target value that is not NaN, instead
+# of concatenating each stream's target tokens and testing all of them (same answer)
+target_nan_first_value: True
+
+# data loader (with source_direct_build): the workers send only the real points of the source
+# tokens, with their number per token and each token's padding row; the stream embedding pads
+# them on the GPU (in each chunk's checkpoint with embed_checkpoint_per_chunk). The embedding gets
+# the same padded tokens (bits, dtype, shape); less host and shared memory and a smaller
+# host-to-device copy. Off until a JUPITER run shows the same loss
+# requires: source_direct_build (ignored without it)
+source_tokens_unpadded: True
