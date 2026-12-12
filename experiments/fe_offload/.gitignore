@@ -1,0 +1,7 @@
+# runtime state of the submissions and fetched results (not code)
+submitted.tsv
+cancelled.tsv
+submit.log
+submit_logs/
+reset_venv.log
+results/
