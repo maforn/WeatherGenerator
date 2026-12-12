@@ -8,8 +8,11 @@
 # Every run: the hackathon data and model (weathergen-configs performance/base_performance_config,
 # healpix level 5, width 2048, 16 FE blocks, 2 forecast steps), all our options
 # (config/optimizations.yml), and the forecast-engine checkpointing of its row in runs.tsv.
-# Layout expected next to WeatherGenerator: ../weathergen-configs (b7fb5c40) and
-# ../WeatherGenerator-private (fs/launch-copy-weathergen-configs, b280e289), as in Matteo's notes.
+# Layout next to WeatherGenerator: ../weathergen-configs (b7fb5c40, as in Matteo's notes) and
+# ../WeatherGenerator-private (main; launched as `make train` on dphpc/dev did). Unlike the launcher
+# branch of Matteo's notes (fs/launch-copy-weathergen-configs), main does not copy
+# weathergen-configs next to the staged code, so streams_directory is given as an absolute path,
+# and it has no --io-timing-memory / --mem: fetch.sh takes the host memory from sacct (MaxRSS).
 #
 # Uses the shared .venv (--link-venv): start reset_venv.sh in tmux afterwards (see README).
 set -u
@@ -18,7 +21,9 @@ D=experiments/fe_offload
 KIND=${KIND:-all}
 # all runs: same seed and batches; 4 workers per GPU as in Matteo's notes (the GPU step is
 # measured without the data wait)
-COMMON=(data_loading.num_workers=4 data_loading.rng_seed=1794328803
+CONFIGS=$(cd .. && pwd)/weathergen-configs
+COMMON=(streams_directory=$CONFIGS/streams/era5_georing_avhrr_synop_highres_2/
+        data_loading.num_workers=4 data_loading.rng_seed=1794328803
         profiling.enabled=True profiling.stop_after_profiling=True
         profiling.pytorch_profiler.enabled=False profiling.repeat=1)
 # timing: 40 steps, one line per step and rank (wait_ms, step_ms, peak GPU memory)
@@ -32,6 +37,12 @@ SNAP=(profiling.wait_iteration=1 profiling.warmup_iteration=1 profiling.active_i
 # the checkpoint options of the other engines in every run, uncomment:
 # COMMON+=(ae_local_checkpoint_outer=False embed_checkpoint_per_chunk=False)
 
+[ "$(git -C ../weathergen-configs rev-parse HEAD)" = b7fb5c40fbf18d57c4193207a4a322277bb45a90 ] \
+    || { echo "../weathergen-configs is not at b7fb5c40"; exit 1; }
+# the Python of the shared .venv (Stages/2025 module), as `make` on dphpc/dev
+export UV_PYTHON_PREFERENCE=only-system
+type module > /dev/null 2>&1 || . "$LMOD_ROOT/lmod/init/bash"
+module load Stages/2025 GCCcore/.13.3.0 Python/3.12.3 > /dev/null 2>&1 || exit 1
 touch $D/submitted.tsv; mkdir -p $D/submit_logs
 while IFS='|' read -r label rid kind options; do
     [ "$label" = label ] && continue
@@ -39,8 +50,8 @@ while IFS='|' read -r label rid kind options; do
     grep -q "	$rid	" $D/submitted.tsv && continue
     if [ "$kind" = time ]; then EXTRA=("${TIME[@]}"); else EXTRA=("${SNAP[@]}"); fi
     # shellcheck disable=SC2086  # options: space-separated key=value pairs
-    uv run --no-sync ../WeatherGenerator-private/hpc/launch-slurm.py \
-        --nodes=1 --time=00:30:00 --mem=0 --link-venv --io-timing-memory \
+    ../WeatherGenerator-private/hpc/launch-slurm.py \
+        --nodes 1 --time 00:30:00 --no-register --link-venv \
         --run-id "$rid" \
         --base-config ../weathergen-configs/performance/base_performance_config.yml \
         --config config/optimizations.yml \

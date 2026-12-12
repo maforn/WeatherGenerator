@@ -35,8 +35,8 @@ checkpoints, and how much host memory do they take?
 
 - Two kinds per label (`runs.tsv`, column `kind`):
   - `time`: 40 steps, per-step line with `wait_ms`, `step_ms`, peak allocated/reserved GPU memory
-    (measurement-only commit `40a3ff9e`, Matteo's port of Florian's step timing), host memory
-    sampled (`--io-timing-memory`).
+    (measurement-only commit `40a3ff9e`, Matteo's port of Florian's step timing), peak host memory
+    per job step from `sacct` (MaxRSS).
   - `snap`: CUDA allocator snapshot of step 3 (wait 1, warmup 1, active 1), as Matteo's memory runs:
     where the peak is, and the FE backward burst.
 
@@ -65,15 +65,16 @@ checkpoints, and how much host memory do they take?
 cd /e/scratch/weatherai/friberg1
 git -C weathergen-configs fetch https://github.com/florianscheidl/weathergen-configs.git main
 git -C weathergen-configs checkout --detach b7fb5c40fbf18d57c4193207a4a322277bb45a90
-git -C WeatherGenerator-private fetch origin fs/launch-copy-weathergen-configs
-git -C WeatherGenerator-private checkout --detach b280e289fd744f16e61a0271e291e6d9ee398d29
 cd WeatherGenerator
 git fetch origin jonah/fe-combined-checkpoint-and-offload
 git checkout jonah/fe-combined-checkpoint-and-offload
 jutil env activate -p e-ext-2025e01-128   # BUDGET_ACCOUNTS
 ```
 
-The branch carries the code, Matteo's measurement-only step-timing port (`8fcaf007`, from
+`WeatherGenerator-private` stays on `main` (the launcher branch of Matteo's notes needs GitLab
+credentials): `submit.sh` passes `streams_directory` as an absolute path, which that branch
+handled by copying `weathergen-configs`, and takes host memory from `sacct` instead of
+`--io-timing-memory`. The branch carries the code, Matteo's measurement-only step-timing port (`8fcaf007`, from
 `40a3ff9e`, off by default) and this folder.
 
 ## Launch
