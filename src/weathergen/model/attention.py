@@ -12,7 +12,9 @@ from functools import partial
 import torch
 from flash_attn import flash_attn_func, flash_attn_varlen_func
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+from torch.utils.checkpoint import checkpoint
 
+from weathergen.model.activation_offload import RecomputeInBackward
 from weathergen.model.layers import LinearNormConditioning
 from weathergen.model.norms import AdaLayerNorm, AdaLNZero, RMSNorm
 from weathergen.model.positional_encoding import rotary_pos_emb_2d
@@ -591,6 +593,28 @@ class MultiCrossAttentionHeadVarlenSlicedQ(torch.nn.Module):
         return outs
 
 
+_LAYER_NORM_CAST: dict = {}
+
+
+def _autocast_layer_norm_cast(device: torch.device, dtype: torch.dtype) -> torch.dtype | None:
+    """The dtype autocast (on, with `dtype`) casts layer_norm inputs to on `device`, or None if
+    it leaves them as they are: float32 on CUDA, None on CPU. Found by running it once."""
+    key = (device.type, dtype)
+    if key not in _LAYER_NORM_CAST:
+        with torch.no_grad():
+            from_low = torch.nn.functional.layer_norm(
+                torch.zeros(1, 2, dtype=dtype, device=device), (2,)
+            )
+            from_f32 = torch.nn.functional.layer_norm(torch.zeros(1, 2, device=device), (2,))
+        if from_low.dtype == torch.float32:
+            _LAYER_NORM_CAST[key] = torch.float32
+        elif from_f32.dtype == dtype:
+            _LAYER_NORM_CAST[key] = dtype
+        else:
+            _LAYER_NORM_CAST[key] = None
+    return _LAYER_NORM_CAST[key]
+
+
 class MultiSelfAttentionHead(torch.nn.Module):
     def __init__(
         self,
@@ -679,7 +703,80 @@ class MultiSelfAttentionHead(torch.nn.Module):
             self.att = self.attention
             self.softmax = torch.nn.Softmax(dim=-1)
 
+        # which activations the backward gets back from the forward when the layer runs without
+        # a checkpoint (set by the forecast engine, see fe_offload_attention_keep): None keeps
+        # everything autograd saves; "flash_inputs" keeps the input, q/k/v as flash attention
+        # gets them, its output and logsumexp (norms, projections, q/k norms and RoPE are
+        # recomputed); "proj_outputs" keeps the input, the q/k/v projection outputs, the flash
+        # output and logsumexp (the norms, casts and RoPE are recomputed, the projections not)
+        self.saved_activations = None
+
+    def _qkv(self, x, coords=None, ada_ln_aux=None):
+        """Norm, q/k/v projections, q/k norms and RoPE: q, k, v as flash attention takes them."""
+        x = self.lnorm(x, ada_ln_aux) if ada_ln_aux is not None else self.lnorm(x)
+        s = [*([x.shape[0], 1] if len(x.shape) == 2 else x.shape[:-1]), self.num_heads, -1]
+        qs = self.lnorm_q(self.proj_heads_q(x).reshape(s)).to(self.dtype)
+        ks = self.lnorm_k(self.proj_heads_k(x).reshape(s)).to(self.dtype)
+        vs = self.proj_heads_v(x).reshape(s).to(self.dtype)
+        if self.with_2d_rope:
+            if coords is None:
+                raise ValueError("coords must be provided when with_2d_rope=True")
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
+        return qs, ks, vs
+
+    def _qkv_marked(self, rc: RecomputeInBackward, x, coords=None):
+        """`_qkv` (plain norm), with the tensors the backward can rebuild cheaply marked in `rc`:
+        the norm input and output as the projections get them, the q/k norm inputs, and q, k as
+        flash attention gets them. Under autocast the casts that autocast does inside an op are
+        written out, so that the op saves the marked tensor; the values are the same."""
+        device = x.device.type
+        if torch.is_autocast_enabled(device):
+            mm_dtype = torch.get_autocast_dtype(device)
+            ln_dtype = _autocast_layer_norm_cast(x.device, mm_dtype)
+
+            def up(t):  # what autocast does to layer_norm inputs (CUDA: float32, CPU: nothing)
+                return t if ln_dtype is None else t.to(ln_dtype)
+
+            def down(t):  # what autocast does to linear inputs
+                return t.to(mm_dtype)
+        else:
+
+            def up(t):
+                return t
+
+            down = up
+
+        def norm(x):
+            return down(self.lnorm(up(x)))
+
+        s = [*([x.shape[0], 1] if len(x.shape) == 2 else x.shape[:-1]), self.num_heads, -1]
+
+        def q_k(qp, kp, coords):
+            qs = self.lnorm_q(up(qp)).to(self.dtype)
+            ks = self.lnorm_k(up(kp)).to(self.dtype)
+            if self.with_2d_rope:
+                if coords is None:
+                    raise ValueError("coords must be provided when with_2d_rope=True")
+                qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
+            return qs, ks
+
+        xn = self.lnorm(rc.mark(up(x), up, x))
+        xn = rc.mark(down(xn), norm, x)
+        qp = self.proj_heads_q(xn).reshape(s)  # kept
+        kp = self.proj_heads_k(xn).reshape(s)  # kept
+        vs = self.proj_heads_v(xn).reshape(s).to(self.dtype)  # kept
+        qs = self.lnorm_q(rc.mark(up(qp), up, qp)).to(self.dtype)
+        ks = self.lnorm_k(rc.mark(up(kp), up, kp)).to(self.dtype)
+        if self.with_2d_rope:
+            qs, ks = rotary_pos_emb_2d(qs, ks, coords, unsqueeze_dim=2)
+        rc.mark(qs, lambda qp, kp, coords: q_k(qp, kp, coords)[0], qp, kp, coords)
+        rc.mark(ks, lambda qp, kp, coords: q_k(qp, kp, coords)[1], qp, kp, coords)
+        return qs, ks, vs
+
     def forward(self, x, coords=None, emb=None, ada_ln_aux=None, **kwargs):
+        if self.saved_activations is not None and not self.is_dit and torch.is_grad_enabled():
+            return self._forward_selective(x, coords, ada_ln_aux)
+
         if self.with_residual:
             x_in = x
 
@@ -722,6 +819,26 @@ class MultiSelfAttentionHead(torch.nn.Module):
             out = x_in + out * gate if self.is_dit else out + x_in
 
         return out
+
+    def _forward_selective(self, x, coords, ada_ln_aux):
+        """`forward` (not DiT) with only `saved_activations` kept for the backward."""
+        dropout_rate = self.dropout_rate if self.training else 0.0
+        if self.saved_activations == "flash_inputs":
+            # the checkpoint keeps its inputs; flash attention keeps q, k, v and its output
+            qs, ks, vs = checkpoint(self._qkv, x, coords, ada_ln_aux, use_reentrant=False)
+            outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
+        elif self.saved_activations == "proj_outputs":
+            if ada_ln_aux is not None:
+                raise ValueError("saved_activations='proj_outputs' needs a plain norm")
+            with RecomputeInBackward() as rc:
+                qs, ks, vs = self._qkv_marked(rc, x, coords)
+                outs = flash_attn_func(qs, ks, vs, softcap=self.softcap, dropout_p=dropout_rate)
+        else:
+            raise ValueError(f"unknown saved_activations {self.saved_activations!r}")
+        if self.use_xsa:
+            outs = _apply_xsa(outs, vs)
+        out = self.proj_out(outs.flatten(-2, -1))
+        return out + x if self.with_residual else out
 
 
 class MultiCrossAttentionHead(torch.nn.Module):

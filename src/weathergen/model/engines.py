@@ -851,6 +851,17 @@ class ForecastingEngine(torch.nn.Module):
         for block in self.fe_blocks:
             block.apply(init_weights_final)
 
+        # fe_offload_attention_keep (with fe_offload_attention): which activations the global
+        # attention layers keep for the backward ("all", "proj_outputs", "flash_inputs", see
+        # MultiSelfAttentionHead.saved_activations); local attention keeps everything
+        keep = self.cf.get("fe_offload_attention_keep", "all")
+        if keep not in ("all", "proj_outputs", "flash_inputs"):
+            raise ValueError(f"fe_offload_attention_keep: unknown value {keep!r}")
+        if self.cf.get("fe_offload_attention", False) and keep != "all":
+            for block in self.fe_blocks:
+                if type(block) is MultiSelfAttentionHead:
+                    block.saved_activations = keep
+
         # For concatenate_hiddendim: project 2D -> D after the full forward pass
         self.out_proj = (
             torch.nn.Linear(_inner_dim, _diffusion_latent_dim, bias=False) if _concat_hd else None

@@ -135,13 +135,6 @@ def _num_checkpoints(layout):
     return 13 if not per_block else -(-NUM_BLOCKS // n)
 
 
-class _Packed:
-    """Stands in for the host copy on CPU."""
-
-    def __init__(self, t):
-        self.t = t.detach().clone()
-
-
 def _offload_on_cpu(packs):
     """Make AsyncCpuOffload treat CPU tensors as offloadable, with clones as host copies (the
     size threshold scaled to the toy: the empty tensors checkpoint saves stay)."""
@@ -149,10 +142,10 @@ def _offload_on_cpu(packs):
 
     def to_host(self, t):
         packs.append(tuple(t.shape))
-        return _Packed(t)
+        return t.detach().clone(), None
 
     AsyncCpuOffload._copy_to_host = to_host
-    AsyncCpuOffload._copy_to_device = lambda self, packed: packed.t
+    AsyncCpuOffload._copy_to_device = lambda self, cpu, copied, device: cpu
 
 
 def _sharded_grads(layout, x, reshard_after_forward, mp_policy):

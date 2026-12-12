@@ -33,6 +33,12 @@ fe_checkpoint_offload_inputs: False
 # ~94 % of the FE recompute time); MLPs and norms keep a checkpoint with the input offloaded.
 # Host memory ~4-5x fe_checkpoint_offload_inputs (L5/w2048 ~15 GiB per GPU).
 fe_offload_attention: False
+# with fe_offload_attention: what the global attention layers keep (in host memory) for the
+# backward. "all": everything autograd saves (~9 latent-sized tensors per layer). "flash_inputs":
+# input, q/k/v after norm and RoPE, flash output and logsumexp; norm, projections, q/k norms and
+# RoPE are recomputed (a checkpoint around them). "proj_outputs": input, q/k/v projection outputs,
+# flash output and logsumexp; norms, casts and RoPE are recomputed, the projections not.
+fe_offload_attention_keep: all
 
 # decoder (PerceiverIOCoordConditioning): project keys/values once per cell, then select each
 # cell's 9 neighbours by index instead of copying them
