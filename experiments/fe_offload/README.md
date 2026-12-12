@@ -77,16 +77,16 @@ The branch carries the code, Matteo's measurement-only step-timing port (`8fcaf0
 
 ## Launchers used (2026-12-12)
 
-- `snap` runs: `WeatherGenerator-private` `main` at `dffaf54` (the JUPITER clone then):
-  `streams_directory` given as an absolute path to the same `weathergen-configs` checkout (that
-  launcher does not copy it next to the staged code), no host-memory sampling (only `sacct` MaxRSS).
-  GPU memory, which these runs measure, does not depend on the launcher.
-- `time` runs: Matteo's launcher, `fs/launch-copy-weathergen-configs` at `b280e289` (pushed to the
-  JUPITER clone from a local clone; JUPITER has no GitLab key), launched as in his notes with
-  `--io-timing-memory`: host PSS of every process every second in
-  `logs/<run_id>/profiling/io_timing/`. A first submission with `dffaf54` (run ids `z1woeeos`,
-  `n90u839d`, `bm1bcn69`, `xksvl5sp`, `p3p7piy5`) was cancelled before it started.
-- `submitted.tsv` records the launcher commit of every run (6th column).
+All 10 runs: WeatherGenerator `904db24f` (branch `jonah/fe-combined-checkpoint-and-offload`; the
+model code is that of `70424db8`, later commits change only this folder), weathergen-configs
+`b7fb5c40`, Matteo's launcher `fs/launch-copy-weathergen-configs` at `b280e289` (pushed to the
+JUPITER clone from a local clone; JUPITER has no GitLab key) with `--io-timing-memory`: host PSS
+of every process every second in `logs/<run_id>/profiling/io_timing/`.
+
+A first submission with the older launcher (`main` at `dffaf54`, absolute `streams_directory`, no
+host-memory sampling) was cancelled before any job started: the time runs under other run ids, the
+snap runs under the same run ids (their staging directories removed). `cancelled.tsv` on JUPITER
+lists those job ids; `submitted.tsv` records the launcher commit of every run (6th column).
 
 ## Launch
 
