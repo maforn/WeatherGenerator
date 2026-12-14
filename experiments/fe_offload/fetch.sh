@@ -11,11 +11,14 @@
 #   sacct.txt         per job step: MaxRSS (peak host memory of the largest task, workers
 #                     included), elapsed time, state
 # Then: bash experiments/fe_offload/analyze.sh
+# For another experiment folder: D=experiments/<folder> bash experiments/fe_offload/fetch.sh
 set -u
-cd "$(dirname "$0")" || exit 1
+cd "$(dirname "$0")/../.." || exit 1
+D=${D:-experiments/fe_offload}
+cd $D || exit 1
 REPO=/e/scratch/weatherai/friberg1/WeatherGenerator
 WORK=/e/scratch/weatherai/shared_work
-rsync -a jupiter:$REPO/experiments/fe_offload/{submitted.tsv,submit.log} . || exit 1
+rsync -a jupiter:$REPO/$D/{submitted.tsv,submit.log} . || exit 1
 while IFS=$'\t' read -r label rid kind job _; do
     out=results/${label}_${kind}_${rid}
     mkdir -p "$out"

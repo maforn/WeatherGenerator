@@ -111,6 +111,7 @@ LAYOUTS = [
     (True, True, 1, False),
     (True, True, 2, False),
     (False, True, 2, True),
+    (False, True, 4, True),
     (True, True, 2, True),
     (True, True, 3, True),
     (True, True, 4, True),

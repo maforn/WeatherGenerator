@@ -17,10 +17,18 @@
 # submitted.tsv records the launcher commit of every run.
 #
 # Uses the shared .venv (--link-venv): start reset_venv.sh in tmux afterwards (see README).
+#
+# Other experiment folders reuse this script: D=experiments/<folder> picks that folder's runs.tsv
+# and submission files; options in <folder>/options (one key=value per line, # comments) are
+# added to every run, and <folder>/time_limit (hh:mm:ss) replaces the 30-minute limit.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
-D=experiments/fe_offload
+D=${D:-experiments/fe_offload}
 KIND=${KIND:-all}
+TIME_LIMIT=00:30:00
+[ -s $D/time_limit ] && TIME_LIMIT=$(tr -d ' \n' < $D/time_limit)
+FOLDER_OPTIONS=()
+[ -s $D/options ] && read -r -a FOLDER_OPTIONS <<< "$(grep -vE '^\s*(#|$)' $D/options | tr '\n' ' ')"
 # all runs: same seed and batches; 4 workers per GPU as in Matteo's notes (the GPU step is
 # measured without the data wait)
 COMMON=(data_loading.num_workers=4 data_loading.rng_seed=1794328803
@@ -60,11 +68,11 @@ while IFS='|' read -r label rid kind options; do
     if [ "$kind" = time ]; then EXTRA=("${TIME[@]}"); else EXTRA=("${SNAP[@]}"); fi
     # shellcheck disable=SC2086  # options: space-separated key=value pairs
     $LAUNCHER \
-        --nodes 1 --time 00:30:00 --no-register --link-venv "${LAUNCH_EXTRA[@]}" \
+        --nodes 1 --time $TIME_LIMIT --no-register --link-venv "${LAUNCH_EXTRA[@]}" \
         --run-id "$rid" \
         --base-config ../weathergen-configs/performance/base_performance_config.yml \
         --config config/optimizations.yml \
-        --options "${COMMON[@]}" "${EXTRA[@]}" $options \
+        --options "${COMMON[@]}" "${FOLDER_OPTIONS[@]}" "${EXTRA[@]}" $options \
         < /dev/null > $D/submit_logs/$rid.log 2>&1
     job=$(grep -oiE "submitted (with ID|batch job):? [0-9]+" $D/submit_logs/$rid.log | grep -oE "[0-9]+$" | tail -1)
     if [ -z "$job" ]; then

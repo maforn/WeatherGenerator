@@ -1,0 +1,4 @@
+# added to every run of this folder (submit.sh with D=experiments/fe_w4096)
+# width 4096 as in Matteo's checkpointing_008: the global latent and the forecast engine; the
+# local engine stays at 2048, depths unchanged
+ae_global_dim_embed=4096
