@@ -12,6 +12,8 @@ import math
 import torch
 import torch.nn as nn
 from omegaconf import OmegaConf
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 
 from weathergen.common.config import Config
 from weathergen.model.attention import (
@@ -31,6 +33,65 @@ from weathergen.model.embeddings import (
 from weathergen.model.layers import MLP, KwargLayerNorm
 from weathergen.model.utils import ActivationFactory, get_ae_local_max_tokens_per_cell
 from weathergen.utils.utils import get_dtype
+
+
+def checkpoint_layers(
+    layers,
+    per_block: bool,
+    x,
+    use_reentrant: bool = False,
+    blocks_per_checkpoint: int = 1,
+    ckpt_mode=True,
+    **kwargs,
+):
+    """Run ``layers`` with one activation checkpoint per layer or, with ``per_block``, per
+    ``blocks_per_checkpoint`` blocks (a block: an attention layer and the layers up to the next
+    one): half as many inputs (or fewer) are saved for the backward pass, with the same math.
+    ``kwargs`` go to every layer, as in the block loops (layers ignore the ones they don't
+    take). ``ckpt_mode`` is the activation_checkpointing mode of the region (true, selective,
+    offload, ...; see checkpointing.maybe_checkpoint)."""
+    attention = (MultiSelfAttentionHead, MultiSelfAttentionHeadLocal, MultiSelfAttentionHeadVarlen)
+    groups: list[list[torch.nn.Module]] = []
+    num_blocks = 0
+    for layer in layers:
+        starts_group = isinstance(layer, attention) and num_blocks % blocks_per_checkpoint == 0
+        num_blocks += isinstance(layer, attention)
+        if not groups or not per_block or starts_group:
+            groups.append([])
+        groups[-1].append(layer)
+    for group in groups:
+        x = maybe_checkpoint(
+            ckpt_mode, _run_layers, group, x, use_reentrant=use_reentrant, **kwargs
+        )
+    return x
+
+
+def forward_hooks_in_recompute(module: nn.Module) -> None:
+    """Call first in a function checkpointed around several FSDP modules that run more than once
+    per step (the forecast engine per step, the local engine per chunk). When the backward
+    recomputes it, FSDP skips the pre-forward hook (weight all-gather and cast of the inputs to
+    the parameter dtype) of the modules that are already in their backward from a later call,
+    so they would run on sharded weights or with float32 inputs. Setting them back to idle lets
+    the recompute run the hooks as the forward did."""
+    if torch._C._current_graph_task_id() == -1:  # not inside a backward pass
+        return
+    for m in module.modules():
+        if isinstance(m, FSDPModule):
+            state = m._get_fsdp_state()
+            if state._training_state == TrainingState.PRE_BACKWARD:
+                state._training_state = TrainingState.IDLE
+
+
+def _run_layers(layers, x, **kwargs):
+    # FSDP gathers a module's weights only for its own backward, so a recompute over several
+    # modules has to gather the weights of the others first
+    if len(layers) > 1:
+        for layer in layers:
+            if isinstance(layer, FSDPModule):
+                layer.unshard()
+    for layer in layers:
+        x = layer(x) if isinstance(layer, torch.nn.LayerNorm) else layer(x, **kwargs)
+    return x
 
 
 class EmbeddingEngine(torch.nn.Module):
@@ -75,6 +136,8 @@ class EmbeddingEngine(torch.nn.Module):
                     stream_name=stream_name,
                     readout_batched=self.cf.get("embed_readout_batched", False),
                     checkpoint_blocks=ckpt_embed,
+                    num_chunks=self.cf.get("embed_num_chunks", 1),
+                    checkpoint_chunks=self.cf.get("embed_checkpoint_per_chunk", False),
                 )
             elif si["embed"]["net"] == "linear":
                 self.embeds[stream_name] = StreamEmbedLinear(
@@ -115,7 +178,10 @@ class EmbeddingEngine(torch.nn.Module):
             if all(s is None for s in sdata):
                 continue
 
-            sdata = torch.cat(sdata).to(tokens_all.dtype)
+            # with source_tokens_on_cpu the tokens are copied to the GPU here, also in the
+            # recompute of the encoder's checkpoint around this engine, so no copy is kept
+            sdata = torch.cat([s.to(tokens_all.device, non_blocking=True) for s in sdata])
+            sdata = sdata.to(tokens_all.dtype)
             # skip empty stream
             if sdata.numel() == 0:
                 continue
@@ -158,10 +224,15 @@ class EmbeddingEngine(torch.nn.Module):
 
         else:
             scatter_idxs = self.get_scatter_idxs_vectorized(batch, num_tokens)
-            scatter_idxs = scatter_idxs.unsqueeze(1).repeat((1, self.cf.ae_local_dim_embed))
 
             # actual scatter operation and apply per cell positional encoding
-            tokens_all.scatter_(0, scatter_idxs, torch.cat(x_embeds))
+            if self.cf.get("embed_index_copy", False):
+                # same result with the 1D row index but without repeating
+                tokens_all.index_copy_(0, scatter_idxs, torch.cat(x_embeds))
+            else:
+                # original path (default)
+                scatter_idxs = scatter_idxs.unsqueeze(1).repeat((1, self.cf.ae_local_dim_embed))
+                tokens_all.scatter_(0, scatter_idxs, torch.cat(x_embeds))
 
         pe_idxs = self.get_pe_idxs_vectorized(batch, num_tokens)
         tokens_all = tokens_all + pe_embed[pe_idxs]
@@ -309,6 +380,18 @@ class LocalAssimilationEngine(torch.nn.Module):
         # exact per-batch max computed on CPU at data prep); defaults to the config bound
         if max_seqlen is None:
             max_seqlen = self.max_seqlen
+        if self.cf.get("checkpoint_per_block", False) and self.ckpt_blocks:
+            # checkpoint_per_block: one checkpoint per attention+MLP block (mode as in
+            # activation_checkpointing.blocks.local_assimilation) instead of one per layer
+            return checkpoint_layers(
+                self.ae_local_blocks,
+                True,
+                tokens_c,
+                use_reentrant,
+                ckpt_mode=self.ckpt_blocks,
+                x_lens=cell_lens_c,
+                max_x_len=max_seqlen,
+            )
         for block in self.ae_local_blocks:
             tokens_c = maybe_checkpoint(
                 self.ckpt_blocks,
@@ -864,17 +947,29 @@ class ForecastingEngine(torch.nn.Module):
                         use_reentrant=False,
                     )
         else:
-            for block in self.fe_blocks:
-                # conditioning is the ungated AdaLN aux signal (always None today, since
-                # dim_aux is only set for the diffusion "ada_ln" conditioning type above).
-                tokens = maybe_checkpoint(
-                    self.ckpt_blocks,
-                    block,
+            if self.cf.get("checkpoint_per_block", False) and self.ckpt_blocks:
+                # checkpoint_per_block / fe_blocks_per_checkpoint: group blocks per checkpoint
+                tokens = checkpoint_layers(
+                    self.fe_blocks,
+                    True,
                     tokens,
+                    blocks_per_checkpoint=self.cf.get("fe_blocks_per_checkpoint", 1),
+                    ckpt_mode=self.ckpt_blocks,
                     coords=coords,
                     ada_ln_aux=conditioning,
-                    use_reentrant=False,
                 )
+            else:
+                for block in self.fe_blocks:
+                    # conditioning is the ungated AdaLN aux signal (always None today, since
+                    # dim_aux is only set for the diffusion "ada_ln" conditioning type above).
+                    tokens = maybe_checkpoint(
+                        self.ckpt_blocks,
+                        block,
+                        tokens,
+                        coords=coords,
+                        ada_ln_aux=conditioning,
+                        use_reentrant=False,
+                    )
 
         if self.out_proj is not None:
             # tokens = self.out_proj(tokens)  # (B, H, 2D) -> (B, H, D)
@@ -1037,13 +1132,18 @@ class TargetPredictionEngineClassic(nn.Module):
         coordinates,
         max_latent_len=None,
         max_output_len=None,
+        latent_index=None,
     ):
+        """``latent_index``: if given, the key/value tokens are ``latent[latent_index]``."""
         tc_tokens = output
         tcs_lens = output_lens
         tokens_stream = latent
         tokens_lens = latent_lens
         tcs_aux = coordinates
 
+        # the cross-attention selects its key/value rows with x_kv_index; the other blocks
+        # ignore it
+        index = {} if latent_index is None else {"x_kv_index": latent_index}
         for block in self.tte:
             tc_tokens = maybe_checkpoint(
                 self.ckpt_blocks,
@@ -1057,6 +1157,7 @@ class TargetPredictionEngineClassic(nn.Module):
                 max_x_len=max_output_len,
                 max_q_len=max_output_len,
                 max_kv_len=max_latent_len,
+                **index,
                 use_reentrant=False,
             )
         return tc_tokens

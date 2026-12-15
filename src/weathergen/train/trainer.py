@@ -10,6 +10,7 @@
 # nor does it submit to any jurisdiction.
 import contextlib
 import copy
+import gc
 import json
 import logging
 import time
@@ -579,6 +580,17 @@ class Trainer(TrainerBase):
             self.dataset_val, **loader_params, sampler=None
         )
 
+        is_model_sharded = cf.with_ddp and cf.with_fsdp
+        # weights, gradients and AdamW states in pinned CPU memory (FSDP only)
+        fsdp_cpu_offload = cf.get("fsdp_cpu_offload", False) and is_model_sharded
+        if cf.get("fsdp_cpu_offload", False) and not fsdp_cpu_offload:
+            logger.warning("fsdp_cpu_offload is ignored: it needs FSDP (with_fsdp, several GPUs)")
+        float16 = cf.with_mixed_precision and self.mixed_precision_dtype == torch.float16
+        if fsdp_cpu_offload and float16:
+            logger.warning(
+                "fsdp_cpu_offload runs without the loss scaler that float16 needs: "
+                "use mixed_precision_dtype bf16"
+            )
         self.model, self.model_params = init_model_and_shard(
             cf,
             self.dataset,
@@ -588,6 +600,7 @@ class Trainer(TrainerBase):
             devices[0],
             cf.with_ddp,
             cf.with_fsdp,
+            cpu_offload=fsdp_cpu_offload,
         )
 
         validate_with_ema_cfg = self.validation_cfg.get("validate_with_ema")
@@ -598,6 +611,8 @@ class Trainer(TrainerBase):
             self.validate_with_ema = False
         self.ema_model = None
         if self.validate_with_ema:
+            # keep the EMA weights in pinned CPU memory (FSDP only)
+            ema_on_cpu = cf.get("ema_on_cpu", False) and is_model_sharded
             meta_ema_model, _ = init_model_and_shard(
                 cf,
                 self.dataset,
@@ -607,6 +622,7 @@ class Trainer(TrainerBase):
                 devices[0],
                 cf.with_ddp,
                 cf.with_fsdp,
+                cpu_offload=ema_on_cpu,
             )
             self.ema_model = EMAModel(
                 self.model,
@@ -614,6 +630,7 @@ class Trainer(TrainerBase):
                 halflife_steps=validate_with_ema_cfg.get("ema_halflife_in_thousands", 1e-3),
                 rampup_ratio=validate_with_ema_cfg.get("ema_ramp_up_ratio", 0.09),
                 is_model_sharded=(cf.with_ddp and cf.with_fsdp),
+                on_cpu=ema_on_cpu,
             )
 
         # model (and EMA model) are initialized: let the ranks' RNGs diverge from here
@@ -642,7 +659,14 @@ class Trainer(TrainerBase):
         self._muon_effective_lr_factor = built.muon_effective_lr_factor
         lr_cfgs = built.lr_cfgs
 
-        if cf.get("training_config").get("optimizer").get("grad_scaling", True):
+        # the CPU optimizer step and gradient clipping are memory bound: a few threads are as
+        # fast, while one per core contends with the data-loader workers (~20x slower)
+        if fsdp_cpu_offload:
+            torch.set_num_threads(cf.get("fsdp_cpu_offload_num_threads", 16))
+        grad_scaling = cf.get("training_config").get("optimizer").get("grad_scaling", True)
+        # GradScaler copies its GPU scale and inf flag to CPU gradients without waiting for the
+        # copies (a race); bfloat16 needs no loss scaling
+        if grad_scaling and not fsdp_cpu_offload:
             self.grad_scaler = torch.amp.GradScaler("cuda")
         assert len(self.dataset) > 0, f"No data found in {self.dataset}"
 
@@ -776,6 +800,12 @@ class Trainer(TrainerBase):
                 self.device,
                 pin=cf.data_loading.get("memory_pinning", False),
                 annotate=self._prefetch_annotator(),
+                to_device_kwargs={
+                    "source_dtype": self.mixed_precision_dtype
+                    if cf.get("source_tokens_in_mixed_precision", False)
+                    else None,
+                    "source_on_cpu": cf.get("source_tokens_on_cpu", False),
+                },
             )
 
         for optimizer in self.optimizers:
@@ -784,6 +814,15 @@ class Trainer(TrainerBase):
         # training loop
         self.t_start = time.time()
         # the gc control's end-of-step work (manual collection, stats) runs after each step
+        gc_every_step = self.cf.get("train_gc_collect_every_step", False)
+        # the embedding casts the source tokens to the mixed-precision dtype first, so keeping
+        # them in that dtype on the device gives the same result with less memory
+        source_dtype = (
+            self.mixed_precision_dtype
+            if self.cf.get("source_tokens_in_mixed_precision", False)
+            else None
+        )
+        source_on_cpu = self.cf.get("source_tokens_on_cpu", False)
         for bidx, batch in self.gc_control.steps(self.train_batches(dataset_iter)):
             if not prefetch_to_device:
                 # (the prefetcher has already pinned, if asked, and copied the batch)
@@ -791,7 +830,7 @@ class Trainer(TrainerBase):
                     # pin memory for faster CPU-GPU transfer
                     batch = batch.pin_memory()
 
-                batch.to_device(self.device)
+                batch.to_device(self.device, source_dtype, source_on_cpu)
 
             with torch.autocast(
                 device_type=f"cuda:{cf.local_rank}",
@@ -919,6 +958,13 @@ class Trainer(TrainerBase):
                 self.save_model(-1)
 
             self.cf.general.istep += 1
+
+            if gc_every_step:
+                # free this step's batch, predictions, targets and loss before the next batch is
+                # copied to the GPU: the loop variables keep them alive until the next step
+                # reassigns them, and a reference cycle until the next garbage collection
+                batch = preds = targets_and_auxs = loss = None
+                gc.collect()
 
         if prefetch_to_device:
             # also reached when the loop is ended early (e.g. the nsys capture-only mode)

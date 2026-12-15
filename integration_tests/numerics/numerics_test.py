@@ -13,6 +13,9 @@ This test must run on a GPU machine with the ERA5 data available.
 
 Command:
 WEATHERGEN_NUMERICS_REF_DIR=<dir> uv run pytest integration_tests/numerics/numerics_test.py -v -s
+
+To check an opt-in technique against the baseline reference, set its options for the re-run:
+WEATHERGEN_NUMERICS_OPTIONS="checkpoint_per_block=True" WEATHERGEN_NUMERICS_REF_DIR=<dir> ...
 """
 
 import os

@@ -81,6 +81,26 @@ def encode_times_source(times, time_win) -> torch.tensor:
     return time_tensor
 
 
+def encode_times_source_runs(times, time_win) -> torch.tensor:
+    """encode_times_source with one encoding per run of equal consecutive times
+
+    A geostationary window has a few times for millions of points, and gridded data repeats each
+    time for the whole grid. Each encoded row depends only on its time, so the first time of each
+    run is encoded and its row repeated: the same rows. With more runs than half the points (e.g.
+    a time per point) or input that is not 1-D datetime64, all times are encoded as before.
+    """
+    times_np = np.asarray(times)
+    if times_np.dtype.kind != "M" or times_np.ndim != 1 or len(times_np) < 2:
+        return encode_times_source(times, time_win)
+    # NaT != NaT, so every NaT is a run of its own
+    change = times_np[1:] != times_np[:-1]
+    if np.count_nonzero(change) + 1 > len(times_np) // 2:
+        return encode_times_source(times, time_win)
+    starts = np.concatenate(([0], np.flatnonzero(change) + 1))
+    run_lens = torch.from_numpy(np.diff(starts, append=len(times_np)))
+    return torch.repeat_interleave(encode_times_source(times_np[starts], time_win), run_lens, dim=0)
+
+
 def encode_times_target(times, time_win) -> torch.tensor:
     """Encode times in the format used for target (relative time in window)
 
@@ -257,6 +277,17 @@ def tokenize_spacetime(
     return idxs_cells, idxs_cells_lens
 
 
+def masked_counts_per_cell(idxs_cells_lens, idxs_lens, mask_tokens):
+    """Tokens kept by mask_tokens (int64) and their data points (int32), per cell; one
+    bincount instead of a tensor per cell."""
+    num_cells = len(idxs_cells_lens)
+    cells = np.repeat(np.arange(num_cells), [len(lens) for lens in idxs_cells_lens])
+    mask = np.asarray(mask_tokens, dtype=bool)
+    tokens = np.bincount(cells[mask], minlength=num_cells)
+    points = np.bincount(cells[mask], weights=np.asarray(idxs_lens)[mask], minlength=num_cells)
+    return torch.from_numpy(tokens), torch.from_numpy(points).to(torch.int32)
+
+
 def tokenize_apply_mask_source(
     idxs_cells,
     idxs_cells_lens,
@@ -267,6 +298,7 @@ def tokenize_apply_mask_source(
     time_win,
     hpy_verts_rots,
     enc_time,
+    counts_bincount=False,
 ):
     """
     Apply masking to the data.
@@ -321,15 +353,20 @@ def tokenize_apply_mask_source(
         # data = data_padded[ : channel_mask]
 
     # local coords
-    num_tokens_per_cell = [len(idxs) for idxs in idxs_cells_lens]
-    mask_tokens_per_cell = torch.split(torch.from_numpy(mask_tokens), num_tokens_per_cell)
-    tokens_per_cell = torch.tensor([t.sum() for t in mask_tokens_per_cell])
-    masked_points_per_cell = torch.tensor(
-        [
-            torch.tensor([len(t) for t, m in zip(tt, mm, strict=False) if m]).sum()
-            for tt, mm in zip(idxs_cells, mask_tokens_per_cell, strict=False)
-        ]
-    ).to(dtype=torch.int32)
+    if counts_bincount:
+        tokens_per_cell, masked_points_per_cell = masked_counts_per_cell(
+            idxs_cells_lens, idxs_lens, mask_tokens
+        )
+    else:
+        num_tokens_per_cell = [len(idxs) for idxs in idxs_cells_lens]
+        mask_tokens_per_cell = torch.split(torch.from_numpy(mask_tokens), num_tokens_per_cell)
+        tokens_per_cell = torch.tensor([t.sum() for t in mask_tokens_per_cell])
+        masked_points_per_cell = torch.tensor(
+            [
+                torch.tensor([len(t) for t, m in zip(tt, mm, strict=False) if m]).sum()
+                for tt, mm in zip(idxs_cells, mask_tokens_per_cell, strict=False)
+            ]
+        ).to(dtype=torch.int32)
     coords_local = get_source_coords_local(coords, hpy_verts_rots, masked_points_per_cell)
 
     # create tensor that contains all data
@@ -357,6 +394,9 @@ def tokenize_apply_mask_target(
     hpy_verts_local,
     hpy_nctrs,
     enc_time,
+    need_values=True,
+    need_coords=True,
+    counts_bincount=False,
 ):
     """
     Apply masking to the data.
@@ -393,24 +433,34 @@ def tokenize_apply_mask_target(
 
     # apply mask
     datetimes = np.atleast_1d(rdata.datetimes[idxs_data])
-    datetimes_enc = enc_time(datetimes, time_win)
-    geoinfos = rdata.geoinfos[idxs_data]
     coords = rdata.coords[idxs_data]
     # datapoints without values (inference without targets) have no data rows
-    data = rdata.data[idxs_data] if len(rdata.data) > 0 else rdata.data
+    if not need_values:  # the caller uses only the coordinates
+        data = None
+    else:
+        data = rdata.data[idxs_data] if len(rdata.data) > 0 else rdata.data
 
     if mask_channels is not None:
         assert False, "to be implemented"
         # data = data_padded[ : channel_mask]
 
-    num_tokens_per_cell = [len(idxs) for idxs in idxs_cells_lens]
-    mask_tokens_per_cell = torch.split(torch.from_numpy(mask_tokens), num_tokens_per_cell)
-    masked_points_per_cell = torch.tensor(
-        [
-            torch.tensor([len(t) for t, m in zip(tt, mm, strict=False) if m]).sum()
-            for tt, mm in zip(idxs_cells, mask_tokens_per_cell, strict=False)
-        ]
-    ).to(dtype=torch.int32)
+    if not need_coords:  # the caller uses only the values
+        return data, datetimes, coords, None, None
+
+    datetimes_enc = enc_time(datetimes, time_win)
+    geoinfos = rdata.geoinfos[idxs_data]
+
+    if counts_bincount:
+        _, masked_points_per_cell = masked_counts_per_cell(idxs_cells_lens, idxs_lens, mask_tokens)
+    else:
+        num_tokens_per_cell = [len(idxs) for idxs in idxs_cells_lens]
+        mask_tokens_per_cell = torch.split(torch.from_numpy(mask_tokens), num_tokens_per_cell)
+        masked_points_per_cell = torch.tensor(
+            [
+                torch.tensor([len(t) for t, m in zip(tt, mm, strict=False) if m]).sum()
+                for tt, mm in zip(idxs_cells, mask_tokens_per_cell, strict=False)
+            ]
+        ).to(dtype=torch.int32)
 
     # compute encoding of target coordinates used in prediction network
     if torch.tensor(idxs_lens).sum() > 0:

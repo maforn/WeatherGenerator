@@ -440,8 +440,12 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         ada_ln_aux=None,
         max_q_len=None,
         max_kv_len=None,
+        x_kv_index=None,
         **kwargs,
     ):
+        """``x_kv_index``: if given, the key/value tokens are ``x_kv[x_kv_index]``; the rows are
+        selected after the (row-wise) normalization and projections, which gives the same keys
+        and values without materializing the selected input rows."""
         # max_q_len / max_kv_len: optional host-side int upper bounds for the per-sequence
         # lengths; passing them avoids the host-device sync of x_*_lens.max() (implicit
         # .item() at the varlen attention int argument boundary).
@@ -457,6 +461,8 @@ class MultiCrossAttentionHeadVarlen(torch.nn.Module):
         s = [x_kv.shape[0], self.num_heads, self.dim_head_proj]
         ks = self.lnorm_k(self.proj_heads_k(x_kv).reshape(s)).to(self.dtype)
         vs = self.proj_heads_v(x_kv).reshape(s)
+        if x_kv_index is not None:
+            ks, vs = ks[x_kv_index], vs[x_kv_index]
 
         # set dropout rate according to training/eval mode as required by flash_attn
         dropout_rate = self.dropout_rate if self.training else 0.0

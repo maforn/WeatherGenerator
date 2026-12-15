@@ -36,7 +36,7 @@ from weathergen.readers_extra.registry import get_extra_reader
 from weathergen.train.utils import Stage, get_batch_size_from_config
 from weathergen.utils.distributed import is_root
 from weathergen.utils.io_timing import io_timer
-from weathergen.utils.utils import is_stream_diagnostic, is_stream_forcing
+from weathergen.utils.utils import get_dtype, is_stream_diagnostic, is_stream_forcing
 
 type AnyDataReader = DataReaderBase | DataReaderAnemoi | DataReaderObs
 type StreamName = str
@@ -49,6 +49,19 @@ FORECAST_DEFAULTS = {
     "policy": None,
     "num_steps": np.array([0], dtype=np.int32),
 }
+
+
+def get_source_tokens_dtype(cf: Config) -> torch.dtype | None:
+    """
+    Dtype the data loader workers convert the source tokens to, None to keep them as they are.
+
+    With ``source_tokens_in_mixed_precision`` the tokens are converted to the mixed-precision
+    dtype, which the embedding casts them to first anyway, so the model input is unchanged.
+    Without ``with_mixed_precision`` the model runs in fp32, so the tokens are kept as they are.
+    """
+    if not (cf.with_mixed_precision and cf.get("source_tokens_in_mixed_precision", False)):
+        return None
+    return get_dtype(cf.mixed_precision_dtype)
 
 
 def collect_datasources(
@@ -83,7 +96,9 @@ def collect_datasources(
         # get source (of potentially multi-step length)
         rdata = get_reader_data(idx)
         with io_timer(sname, f"{type} shuffle + remove nan coords"):
-            rdata = rdata.shuffle(rng, shuffle, num_subset).remove_nan_coords_and_geoinfos()
+            rdata = rdata.shuffle(rng, shuffle, num_subset).remove_nan_coords_and_geoinfos(
+                ds.skip_all_valid_filter_copy
+            )
         with io_timer(sname, f"{type} normalize"):
             rdata.data = normalize_channels(rdata.data)
             rdata.geoinfos = ds.normalize_geoinfos(rdata.geoinfos)
@@ -109,6 +124,8 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
 
         self.mini_epoch = 0
         self.mask_value = 0.0
+        self.source_dtype = get_source_tokens_dtype(cf)
+        self.release_yielded_batch = cf.get("release_yielded_batch", False)
         self.rank = cf.rank
         self.world_size = cf.world_size
         self.diffusion_model_conditioning = cf.get("diffusion", {}).get("conditioning", None)
@@ -118,7 +135,13 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.healpix_level = cf.healpix_level
         self.num_healpix_cells = 12 * 4**self.healpix_level
         self.masker = Masker(cf.healpix_level, stage, cf.streams, self.mode_cfg)
-        self.tokenizer = TokenizerMasking(cf.healpix_level, self.masker)
+        self.tokenizer = TokenizerMasking(
+            cf.healpix_level,
+            self.masker,
+            target_requested_fields_only=cf.get("target_requested_fields_only", False),
+            masked_counts_bincount=cf.get("masked_counts_bincount", False),
+            fast_time_encoding=cf.get("fast_time_encoding", False),
+        )
 
         forecast_cfg = FORECAST_DEFAULTS | OmegaConf.to_object(mode_cfg.get("forecast", {}))
         self.output_offset = forecast_cfg["offset"]
@@ -289,6 +312,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     )
                 with io_timer(stream_name, f"reader construction ({ds_type})"):
                     ds = dataset(filename=filename, **kwargs)
+                ds.skip_all_valid_filter_copy = cf.get("skip_all_valid_filter_copy", False)
 
                 streams_datasets[stream_info["name"]].readers += [ds]
 
@@ -593,6 +617,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             num_steps_input,
             num_output_steps,
             self.num_healpix_cells,
+            source_dtype=self.source_dtype,
         )
 
         sname = stream_info["name"]
@@ -948,6 +973,10 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
                     break
 
             yield batch
+            # the worker has queued the batch, which moved its tensors to shared memory; without
+            # this, the generator keeps it alive while it builds the next one
+            if self.release_yielded_batch:
+                del batch
 
     def __len__(self):
         return self.len

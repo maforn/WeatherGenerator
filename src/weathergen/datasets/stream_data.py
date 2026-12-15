@@ -59,6 +59,7 @@ class StreamData:
         input_steps: int,
         output_steps: int,
         healpix_cells: int,
+        source_dtype: torch.dtype | None = None,
     ) -> None:
         """
         StreamData object
@@ -74,6 +75,9 @@ class StreamData:
             Note -- Last input step and first output step always overlap.
         healpix_cells : int
             Number of healpix cells for source
+        source_dtype : torch.dtype | None
+            If given, the source tokens are converted to it when they are added, i.e. in the
+            data loader worker. None keeps them as produced by the tokenizer.
 
         Returns
         -------
@@ -81,6 +85,7 @@ class StreamData:
         """
 
         self.mask_value = 0.0
+        self.source_dtype = source_dtype
 
         self.input_steps = input_steps
         self.output_steps = output_steps
@@ -142,6 +147,8 @@ class StreamData:
         include_source: bool = True,
         include_target_coords: bool = True,
         include_target_tokens: bool = True,
+        source_dtype: torch.dtype | None = None,
+        source_on_cpu: bool = False,
     ) -> None:
         """
         Move data to GPU
@@ -150,6 +157,10 @@ class StreamData:
         ----------
         device : str
             Device the data is moved/mapped to.
+        source_dtype : torch.dtype | None
+            If given, the source tokens are converted to it on the device.
+        source_on_cpu : bool
+            Keep the source tokens in pinned CPU memory; the embedding copies them to the GPU.
 
         Returns
         -------
@@ -169,9 +180,15 @@ class StreamData:
 
         # move to device if source data is present
         if include_source and not np.array([s is None for s in self.source_tokens_cells]).all():
-            self.source_tokens_cells = [
-                s.to(dv, non_blocking=True) for s in self.source_tokens_cells
-            ]
+            if source_on_cpu:
+                self.source_tokens_cells = [
+                    s.to(dtype=source_dtype).pin_memory() for s in self.source_tokens_cells
+                ]
+            else:
+                self.source_tokens_cells = [
+                    s.to(dv, dtype=source_dtype, non_blocking=True)
+                    for s in self.source_tokens_cells
+                ]
             self.source_tokens_lens = [s.to(dv, non_blocking=True) for s in self.source_tokens_lens]
 
             self.source_idxs_embed = [s.to(dv, non_blocking=True) for s in self.source_idxs_embed]
@@ -221,6 +238,11 @@ class StreamData:
 
         idx = torch.isnan(self.source_tokens_cells[step])
         self.source_tokens_cells[step][idx] = self.mask_value
+
+        # after the NaN masking, so the values equal those of a cast on the GPU; the tokens are
+        # then smaller in shared memory, in host memory and in the host-to-device copy
+        if self.source_dtype is not None:
+            self.source_tokens_cells[step] = self.source_tokens_cells[step].to(self.source_dtype)
 
         self.source_is_spoof[step] = is_spoof
 

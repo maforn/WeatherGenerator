@@ -113,6 +113,8 @@ class DevicePrefetcher:
     annotate:
         Context-manager factory `annotate(name)` for nvtx ranges in the thread (the ranges are
         `prefetch_next_batch` and `prefetch_to_device`); no-op by default.
+    to_device_kwargs:
+        Extra keyword arguments of `batch.to_device` (source_dtype, source_on_cpu).
     wait_timeout_s:
         `close` waits this long for the thread, which cannot be interrupted inside a blocking
         `next(loader_iter)`; it is a daemon thread, so it never keeps the process alive.
@@ -125,10 +127,12 @@ class DevicePrefetcher:
         pin: bool = False,
         annotate: Callable[[str], contextlib.AbstractContextManager] | None = None,
         wait_timeout_s: float = 30.0,
+        to_device_kwargs: dict | None = None,
     ) -> None:
         self._loader_iter = loader_iter
         self._device = torch.device(device)
         self._pin = pin
+        self._to_device_kwargs = to_device_kwargs or {}
         self._annotate = (
             annotate if annotate is not None else (lambda name: contextlib.nullcontext())
         )
@@ -170,11 +174,11 @@ class DevicePrefetcher:
                 with self._annotate("prefetch_to_device"):
                     if self._cuda:
                         with torch.cuda.stream(self._copy_stream):
-                            batch.to_device(self._device)
+                            batch.to_device(self._device, **self._to_device_kwargs)
                         event = torch.cuda.Event()
                         event.record(self._copy_stream)
                     else:
-                        batch.to_device(self._device)
+                        batch.to_device(self._device, **self._to_device_kwargs)
                 self._put((batch, event))
                 # do not keep the batch alive in this frame while waiting for the next one
                 del batch, event

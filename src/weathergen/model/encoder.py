@@ -9,6 +9,7 @@
 
 import torch
 from astropy_healpix import healpy
+from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
 from weathergen.datasets.batch import ModelBatch
@@ -20,6 +21,7 @@ from weathergen.model.engines import (
     Local2GlobalSumEngine,
     LocalAssimilationEngine,
     QueryAggregationEngine,
+    forward_hooks_in_recompute,
 )
 
 # from weathergen.model.model import ModelParams
@@ -216,6 +218,12 @@ class EncoderModule(torch.nn.Module):
 
         return tokens, posteriors
 
+    def _ae_local_checkpointed(self, toks, cell_lens, max_seqlen=None):
+        # ae_local_checkpoint_outer: the local engine runs once per chunk, see
+        # forward_hooks_in_recompute
+        forward_hooks_in_recompute(self.ae_local_engine)
+        return self.ae_local_engine(toks, cell_lens, use_reentrant=False, max_seqlen=max_seqlen)
+
     def assimilate_local_project_chunked(
         self,
         tokens,
@@ -251,6 +259,10 @@ class EncoderModule(torch.nn.Module):
         # host-side token offsets per chunk
         cell_lens_csum_cpu = torch.cumsum(cell_lens_cpu, 0)
 
+        # one checkpoint around each chunk's local engine: only the chunk input is kept until
+        # the backward instead of every block's input, for one more forward of the engine
+        local_outer = self.cf.get("ae_local_checkpoint_outer", False)
+
         num_chunks = cell_lens_cpu.shape[0] // clen
         for i in range(num_chunks):
             # make sure we properly catch all elements in last chunk
@@ -268,9 +280,18 @@ class EncoderModule(torch.nn.Module):
             cell_lens_cur = torch.cat([zero_pad, cell_lens[i * clen : i_end]])
 
             # local assimilation model
-            toks = self.ae_local_engine(
-                toks, cell_lens_cur, use_reentrant=False, max_seqlen=max_tokens_per_cell
-            )
+            if local_outer:
+                toks = checkpoint(
+                    self._ae_local_checkpointed,
+                    toks,
+                    cell_lens_cur,
+                    max_tokens_per_cell,
+                    use_reentrant=False,
+                )
+            else:
+                toks = self.ae_local_engine(
+                    toks, cell_lens_cur, use_reentrant=False, max_seqlen=max_tokens_per_cell
+                )
 
             toks, posteriors_c = self.interpolate_latents(toks)
             posteriors += [posteriors_c]

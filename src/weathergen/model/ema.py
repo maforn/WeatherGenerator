@@ -24,12 +24,16 @@ class EMAModel:
         halflife_steps=float("inf"),
         rampup_ratio=0.09,
         is_model_sharded=False,
+        on_cpu=False,
     ):
+        """on_cpu: empty_model is FSDP-sharded with CPU offloading, so the EMA weights stay in
+        pinned CPU memory (FSDP copies them to the GPU when validating with them)."""
         self.original_model = model
         self.halflife_steps = halflife_steps
         self.rampup_ratio = rampup_ratio
         self.ema_model = empty_model
         self.is_model_sharded = is_model_sharded
+        self.on_cpu = on_cpu
         # Build a name → param map once; used to precompute the update pairs.
         self.src_params = dict(self.original_model.named_parameters())
         self._ema_update_params: list[torch.nn.Parameter] = []
@@ -44,7 +48,7 @@ class EMAModel:
         It operates via the state_dict to be able to deal with sharded tensors in case
         FSDP2 is used.
         """
-        self.ema_model.to_empty(device="cuda")
+        self.ema_model.to_empty(device="cpu" if self.on_cpu else "cuda")
         for p in self.ema_model.parameters():
             p.requires_grad = False
         maybe_sharded_sd = self.original_model.state_dict()
@@ -80,6 +84,8 @@ class EMAModel:
 
         self._ema_update_params = ema_params
         self._src_update_params = src_params
+        # with fsdp_cpu_offload the model's shards are in CPU memory: update shard by shard
+        self._shard_by_shard = self.on_cpu or any(p.device.type == "cpu" for p in src_params)
 
     def get_current_beta(self, cur_step: int, batch_size: int) -> float:
         """
@@ -109,8 +115,22 @@ class EMAModel:
         # determine correct interpolation params
         beta = self.get_current_beta(cur_step, batch_size)
 
-        torch._foreach_mul_(self._ema_update_params, beta)
-        torch._foreach_add_(self._ema_update_params, self._src_update_params, alpha=1.0 - beta)
+        if not self._shard_by_shard:
+            torch._foreach_mul_(self._ema_update_params, beta)
+            torch._foreach_add_(self._ema_update_params, self._src_update_params, alpha=1.0 - beta)
+            return
+
+        # EMA or model shards in pinned CPU memory: the same update on the GPU, shard by shard,
+        # and the result copied back where the EMA shard lives
+        for p_ema, p_src in zip(self._ema_update_params, self._src_update_params, strict=True):
+            ema = p_ema.to_local() if hasattr(p_ema, "to_local") else p_ema
+            src = p_src.to_local() if hasattr(p_src, "to_local") else p_src
+            ema_gpu = ema.to("cuda", non_blocking=True)
+            ema_gpu.mul_(beta).add_(src.to("cuda", non_blocking=True), alpha=1.0 - beta)
+            if ema_gpu is not ema:
+                ema.copy_(ema_gpu, non_blocking=True)
+        # the async copies to and from pinned memory must finish before the CPU uses it
+        torch.cuda.current_stream().synchronize()
 
     @torch.no_grad()
     def forward_eval(self, *args, **kwargs):

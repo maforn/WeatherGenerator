@@ -19,6 +19,7 @@ import astropy_healpix.healpy
 import numpy as np
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
 from weathergen.datasets.batch import BatchSamples
@@ -42,6 +43,7 @@ from weathergen.model.engines import (
     LatentState,
     TargetPredictionEngine,
     TargetPredictionEngineClassic,
+    forward_hooks_in_recompute,
 )
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.utils import get_ae_local_max_tokens_per_cell, get_num_parameters
@@ -808,6 +810,12 @@ class Model(torch.nn.Module):
             z_pre_norm=tokens,
         )
 
+    def _forecast_step_checkpointed(self, tokens, step, **kwargs):
+        # fe_checkpoint_per_step: the forecast engine runs once per step, see
+        # forward_hooks_in_recompute
+        forward_hooks_in_recompute(self.forecast_engine)
+        return self.forecast_engine(tokens, step, **kwargs)
+
     def forward(
         self,
         model_params: ModelParams,
@@ -908,12 +916,26 @@ class Model(torch.nn.Module):
 
             if self.forecast_engine:
                 # apply forecasting engine
-                tokens = self.forecast_engine(
-                    tokens,
-                    step,
-                    meta_info=fe_meta_info,
-                    coords=model_params.rope_coords,
-                )
+                if self.cf.get("fe_checkpoint_per_step", False) and not diff_cf.get(
+                    "enabled", False
+                ):
+                    # keep only the step input for the backward, which reruns this step's
+                    # forecast engine (with its own checkpoints inside) before going through it
+                    tokens = checkpoint(
+                        self._forecast_step_checkpointed,
+                        tokens,
+                        step,
+                        meta_info=fe_meta_info,
+                        coords=model_params.rope_coords,
+                        use_reentrant=False,
+                    )
+                else:
+                    tokens = self.forecast_engine(
+                        tokens,
+                        step,
+                        meta_info=fe_meta_info,
+                        coords=model_params.rope_coords,
+                    )
 
                 # Diffusion denoising trajectory: by default only the final ODE state is a
                 # real forecast-step prediction, decoded once below like any other step.
@@ -1154,7 +1176,21 @@ class Model(torch.nn.Module):
         idxs = (
             model_params.hp_nbours.unsqueeze(0).repeat((batch_size, 1, 1)) + batch_offsets
         ).flatten(0, 1)
-        tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
+        decoder_kwargs = {}
+        if (
+            self.cf.get("decoder_gather_after_kv_projection", False)
+            and self.cf.decoder_type == "PerceiverIOCoordConditioning"
+        ):
+            # pass the row numbers of the 9 neighbours instead of a 9x copy of the tokens; the
+            # decoder projects keys/values once per cell and selects the same rows afterwards
+            num_queries = s[2]
+            rows = torch.arange(num_queries, device=idxs.device)
+            decoder_kwargs["latent_index"] = (
+                idxs.flatten()[:, None] * num_queries + rows
+            ).flatten()
+            tokens_nbors = tokens.reshape(s).flatten(0, 2)
+        else:
+            tokens_nbors = tokens.reshape(s).flatten(0, 1)[idxs.flatten()].flatten(0, 1)
         # TODO: precompute in model_params?
         # 1-ring neighborhood incl. the cell itself; also the (constant) max seqlen for the
         # varlen cross-attention over the latent, passed as host int to avoid a device sync
@@ -1234,7 +1270,8 @@ class Model(torch.nn.Module):
                         tcs_lens,
                     ).unsqueeze(0)  # add ensemble dim: shape is then [1, preds_per_coord, channels]
                 else:
-                    tc_tokens = self.target_token_engines[stream_name](
+                    tc_tokens = self._predict_target_tokens_chunked(
+                        self.target_token_engines[stream_name],
                         latent=tokens_nbors,
                         output=tc_tokens,
                         latent_lens=tokens_nbors_lens,
@@ -1242,6 +1279,7 @@ class Model(torch.nn.Module):
                         coordinates=t_coords,
                         max_latent_len=num_nbors,
                         max_output_len=max_tcs_len,
+                        **decoder_kwargs,
                     )
 
                     # final prediction head to map back to physical space
@@ -1255,3 +1293,76 @@ class Model(torch.nn.Module):
             output.add_physical_prediction(out_step, stream_name, pred)
 
         return output
+
+    def _predict_target_tokens_chunked(
+        self,
+        engine,
+        latent,
+        output,
+        latent_lens,
+        output_lens,
+        coordinates,
+        latent_index=None,
+        max_latent_len=None,
+        max_output_len=None,
+    ) -> torch.Tensor:
+        """Run the target prediction engine over contiguous groups of decoder cells.
+
+        With latent_index (rows of latent forming the packed neighbourhoods), the groups slice
+        latent_index and every group gets the whole latent.
+        """
+        # only engines that support it get latent_index
+        idx_kwarg = {} if latent_index is None else {"latent_index": latent_index}
+        # host-side upper bounds of the per-cell lens (valid for every chunk, which subsets
+        # the cells), passed on to avoid host-device syncs
+        idx_kwarg.update(max_latent_len=max_latent_len, max_output_len=max_output_len)
+        num_chunks = self.cf.get("decoder_num_chunks", 1)
+        if num_chunks <= 1:
+            return engine(
+                latent=latent,
+                output=output,
+                latent_lens=latent_lens,
+                output_lens=output_lens,
+                coordinates=coordinates,
+                **idx_kwarg,
+            )
+
+        # latent_lens / output_lens carry a leading zero; cells are packed in the same order
+        num_cells = latent_lens.shape[0] - 1
+        latent_offsets = torch.cat([latent_lens.new_zeros(1), latent_lens[1:].cumsum(0)])
+        output_offsets = torch.cat([output_lens.new_zeros(1), output_lens[1:].cumsum(0)])
+        bounds = torch.linspace(0, num_cells, num_chunks + 1).long().tolist()
+        latent_bounds = latent_offsets[bounds].tolist()
+        output_bounds = output_offsets[bounds].tolist()
+
+        outs = []
+        for i in range(num_chunks):
+            c0, c1 = bounds[i], bounds[i + 1]
+            l0, l1 = latent_bounds[i], latent_bounds[i + 1]
+            o0, o1 = output_bounds[i], output_bounds[i + 1]
+            chunk_latent_lens = torch.cat([latent_lens[:1], latent_lens[1 + c0 : 1 + c1]])
+            chunk_output_lens = torch.cat([output_lens[:1], output_lens[1 + c0 : 1 + c1]])
+            chunk_output, chunk_coords = output[o0:o1], coordinates[o0:o1]
+            is_empty = o1 == o0
+            if is_empty:
+                chunk_output = output.new_zeros((1, output.shape[-1]))
+                chunk_coords = coordinates.new_zeros((1, coordinates.shape[-1]))
+                chunk_output_lens = torch.zeros_like(chunk_output_lens)
+                chunk_output_lens[1] = 1
+            chunk_idx_kwarg = {"max_latent_len": max_latent_len, "max_output_len": max_output_len}
+            if latent_index is None:
+                chunk_latent = latent[l0:l1]
+            else:
+                chunk_latent = latent
+                chunk_idx_kwarg["latent_index"] = latent_index[l0:l1]
+            out = engine(
+                latent=chunk_latent,
+                output=chunk_output,
+                latent_lens=chunk_latent_lens,
+                output_lens=chunk_output_lens,
+                coordinates=chunk_coords,
+                **chunk_idx_kwarg,
+            )
+            outs.append(out[:0] if is_empty else out)
+
+        return torch.cat(outs)

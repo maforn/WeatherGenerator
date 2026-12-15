@@ -9,6 +9,7 @@
 
 import numpy as np
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from weathergen.model.attention import MultiSelfAttentionHead
 from weathergen.model.checkpointing import maybe_checkpoint
@@ -39,6 +40,8 @@ class StreamEmbedTransformer(torch.nn.Module):
         stream_name="stream_embed",
         readout_batched=False,
         checkpoint_blocks=True,
+        num_chunks=1,
+        checkpoint_chunks=False,
     ):
         """Constructor
 
@@ -51,6 +54,10 @@ class StreamEmbedTransformer(torch.nn.Module):
                 checkpointing policy, see checkpointing.py)
         readout_batched : 'block' readout of all channels in one batched matmul instead of a loop
                 over the channels (same parameters, equal up to rounding)
+        num_chunks : number of pieces the input patches are split into and embedded one after
+                the other, to bound the per-layer recompute + backward burst (see forward)
+        checkpoint_chunks : one (plain) checkpoint per chunk, patch embedding included, so the
+                backward rebuilds one chunk at a time
         """
 
         super(StreamEmbedTransformer, self).__init__()
@@ -69,6 +76,8 @@ class StreamEmbedTransformer(torch.nn.Module):
         self.use_xsa = use_xsa
         self.unembed_mode = unembed_mode
         self.dropout_final_rate = dropout_final_rate
+        self.num_chunks = num_chunks
+        self.checkpoint_chunks = checkpoint_chunks
 
         norm = torch.nn.LayerNorm if norm_type == "LayerNorm" else RMSNorm
 
@@ -175,6 +184,14 @@ class StreamEmbedTransformer(torch.nn.Module):
     def forward_channels(self, x_in):
         peh = positional_encoding_harmonic
 
+        if self.checkpoint_chunks and self.num_chunks > 1 and x_in.shape[0] > 1:
+            # the patch embedding and positional encoding run inside each chunk's checkpoint
+            # too (both are per patch), so nothing of the size of the whole stream is kept: the
+            # backward rebuilds one chunk at a time
+            chunks = [c for c in x_in.tensor_split(self.num_chunks) if c.shape[0] > 0]
+            x = torch.cat([checkpoint(self._embed_layers, c, use_reentrant=False) for c in chunks])
+            return self._readout(x)
+
         # embed provided input data
         x = peh(
             maybe_checkpoint(
@@ -182,10 +199,17 @@ class StreamEmbedTransformer(torch.nn.Module):
             )
         )
 
-        for layer in self.layers:
-            x = maybe_checkpoint(self.ckpt_blocks, layer, x, use_reentrant=False)
+        # Patches (dim 0) are embedded independently (the attention is over the channels of
+        # one patch), so the layers can run over chunks of patches to bound the memory spike.
+        if self.num_chunks > 1 and x.shape[0] > 1:
+            chunks = [c for c in x.tensor_split(self.num_chunks) if c.shape[0] > 0]
+            x = torch.cat([self._layers(c) for c in chunks])
+        else:
+            x = self._layers(x)
 
-        # read out
+        return self._readout(x)
+
+    def _readout(self, x):
         if self.unembed_mode == "full":
             out = self.unembed(self.ln_final(x.flatten(-2, -1)))
         elif self.unembed_mode == "block" and self.readout_batched:
@@ -209,6 +233,15 @@ class StreamEmbedTransformer(torch.nn.Module):
         out = self.dropout_final(out.reshape(-1, self.num_tokens, self.dim_out))
 
         return out
+
+    def _embed_layers(self, x_in):
+        x = positional_encoding_harmonic(self.embed(x_in.transpose(-2, -1)))
+        return self._layers(x)
+
+    def _layers(self, x):
+        for layer in self.layers:
+            x = maybe_checkpoint(self.ckpt_blocks, layer, x, use_reentrant=False)
+        return x
 
     def forward_columns(self, x_in):
         # embed provided input data
